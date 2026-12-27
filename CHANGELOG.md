@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-27
 
 - Resume same-session delivery after asymmetric timeouts. Fix ACK handling, path fallback,
   relay selection, MQTT subscriptions and WebRTC diagnostics. No wire protocol changes.

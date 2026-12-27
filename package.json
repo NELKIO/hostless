@@ -1,10 +1,12 @@
 {
   "name": "hostless",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Serverless multiplayer for static sites: WebRTC when it works, public relays when it doesn't, matches that survive reloads, device sync without accounts.",
   "type": "module",
   "license": "MIT",
-  "sideEffects": ["./dist/ui/register.js"],
+  "sideEffects": [
+    "./dist/ui/register.js"
+  ],
   "engines": {
     "node": ">=22"
   },
