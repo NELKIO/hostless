@@ -387,13 +387,66 @@ const scenarios = {
       await Promise.all([page.click('#click'), other.click('#click')]);
       await until('two clicks in both tabs', async () => (await page.textContent('#count')) === '2' && (await other.textContent('#count')) === '2');
       await page.reload();
+      await page.waitForFunction(() => window.__clicker !== undefined);
       assert.equal(await page.textContent('#count'), '2');
       await other.close();
       await page.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }));
       await page.reload();
       assert.match(await page.textContent('#warning'), /one tab/);
       await page.click('#click');
+      // IndexedDB commits asynchronously even without Web Locks. Check both UI and durability.
+      await page.waitForFunction(() => window.__clicker?.clicks === 3);
       assert.equal(await page.textContent('#count'), '3');
+      await page.reload();
+      await page.waitForFunction(() => window.__clicker !== undefined);
+      assert.equal(await page.textContent('#count'), '3');
+    } finally {
+      await ctx.close();
+    }
+  },
+
+  async 'clicker survives stale localStorage snapshots across lock handoffs'() {
+    const { ctx, page } = await profile();
+    try {
+      // Chromium can grant the next Web Lock before a renderer sees another tab's setItem.
+      await ctx.addInitScript(() => {
+        const get = Storage.prototype.getItem;
+        Storage.prototype.getItem = function (key) {
+          if (key === 'hostless-demo-clicker:save' && window.stale) return null;
+          return get.call(this, key);
+        };
+      });
+      const other = await ctx.newPage();
+      const url = `${base}/clicker.html?${q()}`;
+      await Promise.all([page.goto(url), other.goto(url)]);
+      await page.click('#click');
+      await page.getByText('1', { exact: true }).waitFor();
+      await other.evaluate(() => { window.stale = true; });
+      await other.click('#click');
+      await other.waitForFunction(() => window.__clicker?.clicks === 2);
+      await other.evaluate(() => { window.stale = false; });
+      await other.reload();
+      await other.waitForFunction(() => window.__clicker !== undefined);
+      assert.equal(await other.textContent('#count'), '2');
+    } finally {
+      await ctx.close();
+    }
+  },
+
+  async 'clicker imports the original save once and preserves later progress'() {
+    const { ctx, page } = await profile();
+    try {
+      await page.addInitScript(() => {
+        localStorage.setItem('hostless-demo-clicker:save', JSON.stringify({ ledger: { original: { clicks: 41 } } }));
+      });
+      await page.goto(`${base}/clicker.html?${q()}`);
+      await page.waitForFunction(() => window.__clicker !== undefined);
+      assert.equal(await page.textContent('#count'), '41');
+      await page.click('#click');
+      await page.waitForFunction(() => window.__clicker?.clicks === 42);
+      await page.reload();
+      await page.waitForFunction(() => window.__clicker !== undefined);
+      assert.equal(await page.textContent('#count'), '42');
     } finally {
       await ctx.close();
     }
@@ -419,6 +472,8 @@ const scenarios = {
     await B.page.goto(url);
     for (let i = 0; i < 3; i++) await A.page.click('#click');
     for (let i = 0; i < 2; i++) await B.page.click('#click');
+    await A.page.waitForFunction(() => window.__clicker?.clicks === 3);
+    await B.page.waitForFunction(() => window.__clicker?.clicks === 2);
     const key = await A.page.evaluate(async () => {
       const el = document.querySelector('#sync');
       const k = el.sync.constructor.newKey();

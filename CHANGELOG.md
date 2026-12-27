@@ -11,7 +11,7 @@
   `DeviceSync.unlink()` now reports whether the key was removed. Oversized unreliable
   sends return `false`; already settled results no longer emit `result` on reload.
 - Keep invite host hints and bundled UI registration, surface storage and connection failures,
-  and coordinate clicker progress between tabs with Web Locks.
+  and coordinate clicker progress between tabs with IndexedDB transactions and BroadcastChannel.
 
 ## 0.1.0 — 2026-11-24
 
