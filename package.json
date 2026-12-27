@@ -4,7 +4,7 @@
   "description": "Serverless multiplayer for static sites: WebRTC when it works, public relays when it doesn't, matches that survive reloads, device sync without accounts.",
   "type": "module",
   "license": "MIT",
-  "sideEffects": false,
+  "sideEffects": ["./dist/ui/register.js"],
   "engines": {
     "node": ">=22"
   },

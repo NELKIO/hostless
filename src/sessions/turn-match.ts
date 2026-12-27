@@ -22,9 +22,10 @@ import { Emitter } from '../util/emitter.js';
 import { realClock, type Clock } from '../util/timers.js';
 import { randomHex } from '../util/bytes.js';
 import { sha256Hex } from '../crypto/hash.js';
-import { isRecord, stableJson } from '../util/stable-json.js';
+import { BoundedSet } from '../util/backoff.js';
+import { cloneJson, isRecord, stableJson } from '../util/stable-json.js';
 import { netlog } from '../util/log.js';
-import { verifyValue, type PeerId } from '../identity.js';
+import { isPeerId, verifyValue, type PeerId } from '../identity.js';
 import type { Room, RoomMessage } from '../room/room.js';
 import type { Seat } from '../storage/seats.js';
 import type { Mailbox } from '../mailbox.js';
@@ -88,6 +89,8 @@ export interface TurnJournal {
   lineup: unknown;
   match: (Header & { history: Entry[] }) | null;
   stopped: StopReason | null;
+  /** Distinguish a confirmed but still empty game from an in-flight proposal. */
+  confirmed?: boolean;
   settled: boolean;
 }
 
@@ -134,7 +137,6 @@ export interface TurnMatchOptions<S, M, L> {
 interface Live<S> extends Header {
   history: Entry[];
   state: S;
-  /** state after each prefix length, for cheap re-checks: [0] = initial */
   mySeat: number;
 }
 
@@ -189,7 +191,12 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   private timer: unknown;
   private hostPin: string | null;
   private readyAnswered = new Map<PeerId, number>();
-  private staleAnswered = new Set<string>();
+  private staleAnswered = new BoundedSet<string>(256);
+  private discarded = new BoundedSet<string>(256);
+  private starting = false;
+  private destroyed = false;
+  private restoreTimer: unknown;
+  private publication?: Promise<void>;
   private incompatibleAt = new Map<PeerId, number>();
 
   constructor(opts: TurnMatchOptions<S, M, L>) {
@@ -216,14 +223,16 @@ export class TurnMatch<S, M = unknown, L = unknown> {
     this.timer = this.clock.setInterval(() => this.tick(), 1000);
     for (const p of this.room.getPeers()) this.greet(p.id, true);
     // a restored finished match reports its result again (until the app settles it)
-    if (this.match) queueMicrotask(() => this.afterProgress());
+    // A microtask runs before the caller of await createTurnMatch() can subscribe.
+    if (this.match) this.restoreTimer = this.clock.setTimeout(() => this.afterProgress(), 0);
   }
 
   // ---------------------------------------------------------------- queries
 
   get phase(): MatchPhase {
-    if (this.match && this.engine.result(this.match.state)) return 'finished';
     if (this.stopped) return 'stopped';
+    if (this.starting) return 'lobby';
+    if (this.match && this.engine.result(this.match.state)) return 'finished';
     return this.match ? 'playing' : 'lobby';
   }
 
@@ -252,7 +261,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   }
 
   get myTurn(): boolean {
-    return this.phase === 'playing' && this.turn === this.match!.mySeat;
+    return !this.destroyed && !this.starting && this.phase === 'playing' && this.turn === this.match!.mySeat;
   }
 
   get result(): MatchResult | null {
@@ -293,8 +302,10 @@ export class TurnMatch<S, M = unknown, L = unknown> {
 
   /** Announce (or withdraw with null) this player's lineup. Only in the lobby. */
   ready(lineup: L | null): boolean {
-    if (this.match || this.stopped) return false;
+    if (this.destroyed || this.match || this.stopped) return false; // proposals lock the lineup until reset
+    lineup = cloneJson(lineup);
     if (lineup !== null && this.engine.validateLineup && !this.engine.validateLineup(lineup)) return false;
+    if (!this.room.fits({ v: TURN_PROTOCOL, t: 'ready', rev: this.rev + 1, lineup }, this.channelName)) return false;
     this.lineup = lineup;
     this.rev++;
     this.persist();
@@ -307,11 +318,14 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   /** Make a move. false: not our turn, illegal, or it could not be stored safely. */
   move(move: M): boolean {
     const m = this.match;
-    if (!m || this.phase !== 'playing' || this.engine.turn(m.state) !== m.mySeat) return false;
+    if (!m || !this.myTurn || m.history.length >= MAX_HISTORY) return false;
+    move = cloneJson(move);
+    if (this.engine.validateMove && !this.engine.validateMove(move)) return false;
     const next = this.engine.apply(m.state, m.mySeat, move);
-    if (!next) return false;
+    if (next === null) return false;
     const index = m.history.length;
     const entry: Entry = { s: m.mySeat, m: move, sig: this.room.identity.signValue({ id: m.id, i: index, s: m.mySeat, m: move }) };
+    if (!this.room.fits({ ...this.stateMsg(index), moves: [entry], len: index + 1 }, this.channelName)) return false;
     if (this.journalSeat && !this.journalSeat.commit(this.journal({ ...m, history: [...m.history, entry] }))) {
       this.events.emit('storage-error');
       this.emit();
@@ -331,9 +345,11 @@ export class TurnMatch<S, M = unknown, L = unknown> {
    */
   leave({ quit = false }: { quit?: boolean } = {}): void {
     const p = this.phase;
+    if (this.destroyed) return;
+    if (p === 'finished') this.mailboxTick(this.clock.now());
     if (p === 'finished' || p === 'stopped') return this.destroy();
-    if (!this.match || quit) {
-      const reason: StopReason = this.match ? 'quit' : 'left';
+    if (!this.match || this.starting || quit) {
+      const reason: StopReason = this.match && quit ? 'quit' : 'left';
       this.sendAll({ v: TURN_PROTOCOL, t: 'stop', id: this.match?.id ?? null, reason });
       this.stop(reason, null);
     }
@@ -342,11 +358,22 @@ export class TurnMatch<S, M = unknown, L = unknown> {
 
   /** The app took the result into account (awarded points...): it is not emitted again on reload. */
   settle(): void {
+    if (this.phase !== 'finished' || this.settledFlag || this.destroyed) return;
+    if (this.journalSeat && !this.journalSeat.commit({ ...this.journal(), settled: true }, { settled: true })) {
+      this.events.emit('storage-error');
+      return;
+    }
     this.settledFlag = true;
-    this.persist({ settled: true });
+  }
+
+  /** Wait for an in-flight final archive attempt (bounded by the mailbox relay timeout). */
+  async flushMailbox(): Promise<void> {
+    await this.publication;
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.clock.clearTimeout(this.restoreTimer);
     for (const off of this.offs) off();
     this.offs = [];
     this.clock.clearInterval(this.timer);
@@ -363,6 +390,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       lineup: this.lineup,
       match: match ? { id: match.id, seats: match.seats, lineups: match.lineups, sig: match.sig, hs: match.hs, history: match.history } : null,
       stopped: this.stopped,
+      confirmed: !!match && !this.starting,
       settled: this.settledFlag,
     };
   }
@@ -379,19 +407,25 @@ export class TurnMatch<S, M = unknown, L = unknown> {
     this.stopped = j.stopped ?? null;
     if (j.match) {
       const live = this.verifyHeader(j.match);
-      if (!live) return;
+      if (!live || !Array.isArray(j.match.history)) throw new Error('hostless: invalid or incompatible match journal');
       const applied = this.applyEntries(live, 0, j.match.history, false);
       if (applied !== j.match.history.length) {
-        netlog('turn-restore-failed', { at: applied });
-        return;
+        throw new Error(`hostless: invalid match journal at move ${applied}`);
       }
       this.match = live;
+      this.starting = j.confirmed === false && live.history.length === 0 && !this.stopped && !this.engine.result(live.state);
     }
   }
 
   // ---------------------------------------------------------------- protocol
 
   private send(peer: PeerId, msg: Msg): void {
+    // A late joiner can need a suffix larger than one link message. Its head asks for the rest.
+    if (msg.t === 'state') {
+      while (msg.moves.length > 1 && !this.room.fits(msg, this.channelName)) {
+        msg = { ...msg, moves: msg.moves.slice(0, Math.ceil(msg.moves.length / 2)) };
+      }
+    }
     this.room.send(peer, msg, { channel: this.channelName });
   }
 
@@ -406,7 +440,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
     return this.match.seats.filter((p) => p !== this.room.peerId && inRoom.includes(p));
   }
 
-  private stateMsg(from: number): Msg {
+  private stateMsg(from: number): StateMsg {
     const m = this.match!;
     const base = Math.max(0, Math.min(from, m.history.length));
     return { v: TURN_PROTOCOL, t: 'state', id: m.id, seats: m.seats, lineups: m.lineups, sig: m.sig, hs: m.hs, base, moves: m.history.slice(base), len: m.history.length };
@@ -431,6 +465,11 @@ export class TurnMatch<S, M = unknown, L = unknown> {
 
   /** a peer appeared / restarted / came back */
   private greet(peer: PeerId, fresh: boolean): void {
+    if (this.match && !this.match.seats.includes(peer)) return;
+    if (this.stopped) {
+      if (this.match) this.send(peer, { v: TURN_PROTOCOL, t: 'stop', id: this.match.id, reason: this.stopped });
+      return;
+    }
     this.touch(peer);
     if (fresh) this.known.set(peer, -1);
     if (this.match) {
@@ -441,7 +480,13 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   }
 
   private onLeave(peer: PeerId): void {
-    if (!this.match && this.lobbyOf.delete(peer)) {
+    this.incompatibleAt.delete(peer);
+    this.readyAnswered.delete(peer);
+    if (!this.match?.seats.includes(peer)) {
+      this.lastSeen.delete(peer);
+      this.known.delete(peer);
+    }
+    if (this.lobbyOf.delete(peer) && !this.match) {
       this.events.emit('lobby', this.lobby);
       this.emit();
     }
@@ -457,7 +502,8 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   }
 
   private receive(peer: PeerId, raw: unknown): void {
-    if (!isRecord(raw) || typeof raw.t !== 'string') return;
+    if (this.destroyed || this.stopped || !isRecord(raw) || typeof raw.t !== 'string') return;
+    if (this.match && !this.match.seats.includes(peer)) return;
     const msg = raw as unknown as Msg;
     if (msg.v !== TURN_PROTOCOL) {
       // never answer a stop (two versions would answer each other forever); at most every 10 s
@@ -490,7 +536,10 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   private onReset(peer: PeerId, msg: Extract<Msg, { t: 'reset' }>): void {
     const m = this.match;
     if (!m || msg.id !== m.id || peer !== m.seats[0] || m.history.length > 0) return;
+    this.discarded.add(m.id);
+    this.known.clear();
     this.match = null;
+    this.starting = false;
     this.persist();
     this.emit();
     this.send(peer, { v: TURN_PROTOCOL, t: 'ready', rev: this.rev, lineup: this.lineup });
@@ -509,7 +558,10 @@ export class TurnMatch<S, M = unknown, L = unknown> {
         if (msg.lineup !== null && this.engine.validateLineup && !this.engine.validateLineup(msg.lineup)) return;
         this.lobbyOf.set(peer, { rev: msg.rev, lineup: msg.lineup });
         for (const p of m.seats) if (p !== this.room.peerId) this.send(p, { v: TURN_PROTOCOL, t: 'reset', id: m.id });
+        this.discarded.add(m.id);
+        this.known.clear();
         this.match = null;
+        this.starting = false;
         this.persist();
         this.emit();
         this.tryStart();
@@ -560,12 +612,13 @@ export class TurnMatch<S, M = unknown, L = unknown> {
 
   private onStop(peer: PeerId, msg: Extract<Msg, { t: 'stop' }>): void {
     if (this.phase === 'finished') return;
+    if (!this.match && this.hostPin && !this.isHost && !peer.startsWith(this.hostPin)) return;
     const reason: StopReason = (['left', 'quit', 'timeout', 'version'] as const).includes(msg.reason) ? msg.reason : 'left';
     if (this.match) {
       if (msg.id !== this.match.id && msg.id !== null) return;
       if (!this.match.seats.includes(peer)) return;
       // during a match a peer that merely left pauses it; quit and version end it
-      if (reason === 'left' || reason === 'timeout') return;
+      if ((reason === 'left' || reason === 'timeout') && !this.starting) return;
     }
     this.stop(reason, peer);
   }
@@ -599,13 +652,18 @@ export class TurnMatch<S, M = unknown, L = unknown> {
     }
     const sig = this.signatureOf(state);
     const hs = this.room.identity.signValue({ id, seats, lineups, sig });
-    this.match = { id, seats, lineups, sig, hs, history: [], state, mySeat: 0 };
+    const header = { id, seats, lineups, sig, hs };
+    if (!this.room.fits({ v: TURN_PROTOCOL, t: 'state', ...header, base: 0, moves: [], len: 0 }, this.channelName)) {
+      this.events.emit('incompatible', { peer: this.room.peerId, reason: 'match header too large' });
+      return;
+    }
+    this.match = { ...header, history: [], state, mySeat: 0 };
     for (const p of seats.slice(1)) {
       this.known.set(p, -1);
       this.status.set(p, 'online');
     }
+    this.starting = true;
     this.persist();
-    this.events.emit('start', { matchId: id, seats: [...seats], mySeat: 0 });
     this.broadcastState();
     this.emit();
   }
@@ -617,7 +675,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   /** check a header (signature of the setup by the host) and build the initial state */
   private verifyHeader(h: Header): Live<S> | null {
     if (!validMatchId(h.id) || !Array.isArray(h.seats) || h.seats.length !== this.seatCount || !Array.isArray(h.lineups) || h.lineups.length !== this.seatCount) return null;
-    if (new Set(h.seats).size !== h.seats.length) return null;
+    if (!h.seats.every(isPeerId) || new Set(h.seats).size !== h.seats.length) return null;
     const mySeat = h.seats.indexOf(this.room.peerId);
     if (mySeat < 0) return null;
     if (this.hostPin && mySeat !== 0 && !h.seats[0].startsWith(this.hostPin)) return null;
@@ -652,7 +710,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       if (this.engine.validateMove && !this.engine.validateMove(e.m)) return i;
       if (!verifyValue(m.seats[seat], { id: m.id, i, s: seat, m: e.m }, e.sig)) return i;
       const next = this.engine.apply(m.state, seat, e.m as M);
-      if (!next) return i;
+      if (next === null) return i;
       m.history.push({ s: e.s, m: e.m, sig: e.sig });
       m.state = next;
       if (emit) this.events.emit('move', { index: i, seat, move: e.m, mine: seat === m.mySeat });
@@ -661,30 +719,32 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   }
 
   private onState(peer: PeerId, msg: StateMsg, archived: boolean): boolean {
+    if (this.destroyed || this.stopped) return false;
     if (!Number.isSafeInteger(msg.base) || msg.base < 0 || !Array.isArray(msg.moves) || !Number.isSafeInteger(msg.len)) return false;
     let m = this.match;
     let fresh = false;
     if (!m) {
-      if (archived || this.stopped) return false;
+      if (archived || this.discarded.has(msg.id)) return false;
+      // A delayed relay of a zero-move proposal can race the host's reset on another link.
+      // Only the host can introduce an empty match; any seat can still relay signed history.
+      if (msg.moves.length === 0 && msg.seats?.[0] !== peer) return false;
       // only a header genuinely signed by its host (and the pinned host, if any) is worth a look
-      if (!Array.isArray(msg.seats) || typeof msg.seats[0] !== 'string' || !msg.seats.includes(this.room.peerId)) return false;
+      if (!Array.isArray(msg.seats) || typeof msg.seats[0] !== 'string' || !msg.seats.includes(this.room.peerId) || !msg.seats.includes(peer)) return false;
+      if ((msg.seats[0] === this.room.peerId) !== this.isHost) return false;
       if (this.hostPin && msg.seats[0] !== this.room.peerId && !msg.seats[0].startsWith(this.hostPin)) return false;
       if (!verifyValue(msg.seats[0], { id: msg.id, seats: msg.seats, lineups: msg.lineups, sig: msg.sig }, msg.hs)) return false;
       const live = this.verifyHeader(msg);
       if (!live) {
         // an authentic header we cannot reproduce: different rules
-        {
-          this.events.emit('incompatible', { peer, reason: 'setup mismatch' });
-          this.send(peer, { v: TURN_PROTOCOL, t: 'stop', id: msg.id, reason: 'version' });
-          this.stop('version', peer);
-        }
+        this.events.emit('incompatible', { peer, reason: 'setup mismatch' });
+        this.send(peer, { v: TURN_PROTOCOL, t: 'stop', id: msg.id, reason: 'version' });
+        this.stop('version', peer);
         return false;
       }
       if (stableJson(live.lineups[live.mySeat]) !== stableJson(this.lineup)) {
         // the host started with an older lineup of ours: tell it the current one (once per match;
         // the host replaces the match)
-        if (!this.staleAnswered.has(`${live.id}/${this.rev}`)) {
-          this.staleAnswered.add(`${live.id}/${this.rev}`);
+        if (this.staleAnswered.add(`${live.id}/${this.rev}`)) {
           this.send(peer, { v: TURN_PROTOCOL, t: 'ready', rev: this.rev, lineup: this.lineup });
         }
         return false;
@@ -703,10 +763,11 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       // an archive may only finish a match, never move it to a non-final position
       const probe: Live<S> = { ...m, history: [...m.history] };
       const reached = this.applyEntries(probe, msg.base, msg.moves, false);
-      if (reached < 0 || !this.engine.result(probe.state)) return false;
+      if (reached !== msg.len || msg.len !== msg.base + msg.moves.length || !this.engine.result(probe.state)) return false;
+      this.known.set(peer, reached);
     }
     const before = m.history.length;
-    const reached = msg.base <= m.history.length ? this.applyEntries(m, msg.base, msg.moves, !fresh) : m.history.length;
+    const reached = msg.base <= m.history.length ? this.applyEntries(m, msg.base, msg.moves, !fresh && !this.starting) : m.history.length;
     if (reached < 0) {
       netlog('turn-conflict', { peer, matchId: m.id });
       this.events.emit('incompatible', { peer, reason: 'conflicting history' });
@@ -716,9 +777,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       this.match = m;
       this.lobbyOf.clear();
       for (const p of m.seats) if (p !== this.room.peerId) this.status.set(p, this.room.getPeer(p) ? 'online' : 'waiting');
-      this.persist();
-      this.events.emit('start', { matchId: m.id, seats: [...m.seats], mySeat: m.mySeat });
-      m.history.forEach((e, i) => this.events.emit('move', { index: i, seat: e.s, move: e.m, mine: e.s === m!.mySeat }));
+      this.starting = true;
     }
     const sentLen = msg.base + msg.moves.length;
     if (!archived && reached >= sentLen) this.known.set(peer, Math.max(this.known.get(peer) ?? -1, sentLen));
@@ -726,11 +785,12 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       this.persist();
       // tell everyone what we hold now (acknowledgement + relay to seats that may lack it)
       this.broadcastState();
+      if (fresh) this.head();
       this.afterProgress();
     } else if (!archived && m.history.length > sentLen) {
       this.send(peer, this.stateMsg(sentLen));
     }
-    if (!archived) this.head(peer);
+    if (!archived && !fresh) this.head(peer);
     this.emit();
     return true;
   }
@@ -738,11 +798,22 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   /** called after the history grew or acknowledgements arrived */
   private afterProgress(): void {
     const m = this.match;
-    if (!m) return;
+    if (!m || this.destroyed || this.stopped) return;
+    // A lineup can still change while the initial header is in flight. Nobody may
+    // make the first move until every seat has acknowledged this exact match id.
+    if (this.starting && (m.history.length || this.everyoneHasIt)) {
+      this.starting = false;
+      this.persist();
+      const initial = m.history.slice();
+      this.events.emit('start', { matchId: m.id, seats: [...m.seats], mySeat: m.mySeat });
+      initial.forEach((e, i) => this.events.emit('move', { index: i, seat: e.s, move: e.m, mine: e.s === m.mySeat }));
+    }
+    if (this.starting) return;
     const res = this.engine.result(m.state);
-    if (res && !this.resultSent) {
+    if (res && !this.resultSent && !this.settledFlag) {
       this.resultSent = true;
       this.persist();
+      this.mailboxTick(this.clock.now());
       this.events.emit('result', { ...res, matchId: m.id, mySeat: m.mySeat, settled: this.settledFlag });
     }
     this.emit();
@@ -779,7 +850,8 @@ export class TurnMatch<S, M = unknown, L = unknown> {
     }
     if (now - this.lastHead >= this.o.headMs) {
       this.lastHead = now;
-      if (m) this.head();
+      if (m && this.stopped) this.sendAll({ v: TURN_PROTOCOL, t: 'stop', id: m.id, reason: this.stopped });
+      else if (m) this.head();
       else if (!this.stopped) this.sendAll({ v: TURN_PROTOCOL, t: 'ready', rev: this.rev, lineup: this.lineup });
     }
     this.mailboxTick(now);
@@ -794,7 +866,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       this.storeAttempts++;
       this.nextStoreAt = now + 15_000;
       const to = m.seats.filter((p) => p !== this.room.peerId);
-      void this.mailbox
+      this.publication = this.mailbox
         .put(m.id, this.stateMsg(0), to)
         .then((accepted) => {
           if (accepted > 0) this.stored = true;
@@ -802,7 +874,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
         .catch(() => {});
     }
     // an unfinished match with a seat gone for long: maybe it finished the match and left a copy
-    if (!finished && this.phase === 'playing') {
+    if (!finished && !this.stopped) {
       for (const peer of m.seats) {
         if (peer === this.room.peerId || this.status.get(peer) !== 'waiting') continue;
         const slot = this.lookupAt.get(peer) ?? { next: now, delay: 10_000 };

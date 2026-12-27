@@ -11,13 +11,14 @@
 import { sha256Hex } from './crypto/hash.js';
 import { generateSecret, isValidSecret } from './crypto/schnorr.js';
 import { fromHex, isHex, toHex } from './util/bytes.js';
-import { isRecord } from './util/stable-json.js';
+import { isRecord, tryParse } from './util/stable-json.js';
 import { realClock, type Clock } from './util/timers.js';
-import { signEvent, verifyEvent, type NostrEvent } from './nostr/event.js';
+import { isEventShape, signEvent, verifyEvent, type NostrEvent } from './nostr/event.js';
 import { publishEvent, queryRelays } from './nostr/pool.js';
 import type { WsFactory } from './nostr/socket.js';
 import { DEFAULT_STORAGE_RELAYS } from './paths/defaults.js';
-import { defaultStorage, SafeStore, type StorageLike } from './storage/kv.js';
+import { defaultStorage, type StorageLike } from './storage/kv.js';
+import { defaultLocks, tryLock, type LockManagerLike } from './storage/locks.js';
 
 export const STATS_KIND = 30078;
 
@@ -34,10 +35,11 @@ export interface Totals {
 }
 
 const MAX_KEYS = 200;
+const MAX_REPORT_CHARS = 20_000;
 
 export function cleanReport(x: unknown): Report | null {
   if (!isRecord(x)) return null;
-  const out: Report = {};
+  const out: Report = Object.create(null);
   let n = 0;
   for (const [k, v] of Object.entries(x)) {
     if (++n > MAX_KEYS || k.length > 64) return null;
@@ -45,7 +47,7 @@ export function cleanReport(x: unknown): Report | null {
       if (!Number.isFinite(v) || v < 0 || v > 1e12) return null;
       out[k] = v;
     } else if (isRecord(v)) {
-      const inner: Record<string, number> = {};
+      const inner: Record<string, number> = Object.create(null);
       let m = 0;
       for (const [ik, iv] of Object.entries(v)) {
         if (++m > MAX_KEYS || ik.length > 64 || typeof iv !== 'number' || !Number.isFinite(iv) || iv < 0 || iv > 1e12) return null;
@@ -66,37 +68,60 @@ export interface PublicStatsOptions {
   relays?: readonly string[];
   ws?: WsFactory;
   storage?: StorageLike | null;
+  /** default navigator.locks; null: no locking available */
+  locks?: LockManagerLike | null;
   clock?: Clock;
   debounceMs?: number;
   timeoutMs?: number;
 }
 
 export class PublicStats {
-  private store: SafeStore;
+  private storage: StorageLike | null;
   private clock: Clock;
   private timer: unknown = null;
+  private opening: Promise<Uint8Array | null> | null = null;
   private lastPublished: string | null = null;
+  private lastCreated = -Infinity;
+  private _reachable = 0;
   readonly tag: string;
   readonly d: string;
 
   constructor(private o: PublicStatsOptions) {
-    this.store = new SafeStore(o.storage === undefined ? defaultStorage() : o.storage);
+    this.storage = o.storage === undefined ? defaultStorage() : o.storage;
     this.clock = o.clock ?? realClock;
     this.tag = sha256Hex(`hostless/1/stats/${o.app}`).slice(0, 32);
     this.d = `hostless-stats:${this.tag}`;
   }
 
-  /** the per-browser key (created on first use; null without storage: nothing is published) */
-  private secret(): Uint8Array | null {
+  /** Relays that completed the last totals query (zero before the first query). */
+  get reachable(): number {
+    return this._reachable;
+  }
+
+  /** A failed read must never be treated as permission to replace this browser's key. */
+  private async secret(): Promise<Uint8Array | null> {
+    const storage = this.storage;
+    if (!storage) return null;
     const k = `hostless:${this.o.app}:stats-key`;
-    const saved = this.store.get(k);
-    if (saved && isHex(saved, 64) && isValidSecret(fromHex(saved))) return fromHex(saved);
-    if (!this.store.available) return null;
-    const fresh = generateSecret();
-    if (!this.store.set(k, toHex(fresh))) return null;
-    // two tabs may race on the first write: whatever is stored now is the key
-    const now = this.store.get(k);
-    return now && isHex(now, 64) ? fromHex(now) : null;
+    try {
+      let saved = storage.getItem(k);
+      if (saved === null) {
+        const lock = await tryLock(this.o.locks === undefined ? defaultLocks() : this.o.locks, k);
+        try {
+          saved = storage.getItem(k);
+          if (saved === null && lock.status !== 'busy') {
+            storage.setItem(k, toHex(generateSecret()));
+            saved = storage.getItem(k);
+          }
+        } finally {
+          if (lock.status === 'held') await lock.release();
+        }
+      }
+      const secret = isHex(saved, 64) ? fromHex(saved) : null;
+      return secret && isValidSecret(secret) ? secret : null;
+    } catch {
+      return null;
+    }
   }
 
   /** Publish this browser's report now; resolves with how many relays took it. */
@@ -104,13 +129,24 @@ export class PublicStats {
     const report = cleanReport(this.o.report());
     if (!report || empty(report)) return 0;
     const text = JSON.stringify(report);
-    if (text === this.lastPublished) return 0;
-    const secret = this.secret();
+    if (text.length > MAX_REPORT_CHARS || text === this.lastPublished) return 0;
+    this.lastPublished = null;
+    // If initialization needs a lock, later calls must not get a timestamp before earlier ones.
+    this.opening ??= this.secret().finally(() => { this.opening = null; });
+    const secret = await this.opening;
     if (!secret) return 0;
-    const event = signEvent(secret, { kind: STATS_KIND, created_at: Math.floor(this.clock.now() / 1000), tags: [['d', this.d], ['t', this.tag]], content: text });
+    const previous = this.lastCreated;
+    const createdAt = Math.max(Math.floor(this.clock.now() / 1000), previous + 1);
+    this.lastCreated = createdAt;
+    const event = signEvent(secret, { kind: STATS_KIND, created_at: createdAt, tags: [['d', this.d], ['t', this.tag]], content: text });
     const res = await publishEvent(event, { relays: this.o.relays ?? DEFAULT_STORAGE_RELAYS, ws: this.o.ws, timeoutMs: this.o.timeoutMs ?? 7000 });
-    if (res.accepted) this.lastPublished = text;
-    return res.accepted;
+    // A relay can reply OK true but keep a newer version, which would still win in totals.
+    const superseded = res.replies.filter((r) => r.ok && /newer|superseded/i.test(r.message ?? '')).length;
+    if (createdAt === this.lastCreated) {
+      if (!res.accepted) this.lastCreated = previous;
+      else this.lastPublished = superseded ? null : text;
+    }
+    return res.accepted - superseded;
   }
 
   /** Publish after `debounceMs` of quiet (call it after every change). */
@@ -125,6 +161,7 @@ export class PublicStats {
   /** Read every browser's newest valid report and add them up. */
   async totals(): Promise<Totals> {
     const res = await queryRelays({ kinds: [STATS_KIND], '#t': [this.tag], limit: 5000 }, { relays: this.o.relays ?? DEFAULT_STORAGE_RELAYS, ws: this.o.ws, timeoutMs: this.o.timeoutMs ?? 7000 });
+    this._reachable = res.reachable;
     return totalOf(res.events, this.d);
   }
 
@@ -137,30 +174,30 @@ export class PublicStats {
 export function totalOf(events: NostrEvent[], d: string): Totals {
   const byAuthor = new Map<string, NostrEvent[]>();
   for (const e of events) {
-    if (e?.kind !== STATS_KIND || !Array.isArray(e.tags) || !e.tags.some((t) => t[0] === 'd' && t[1] === d)) continue;
-    if (typeof e.content !== 'string' || e.content.length > 20_000) continue;
-    byAuthor.set(e.pubkey, [...(byAuthor.get(e.pubkey) ?? []), e]);
+    if (!isEventShape(e) || e.kind !== STATS_KIND || e.content.length > MAX_REPORT_CHARS) continue;
+    if (!e.tags.some((t) => t[0] === 'd' && t[1] === d)) continue;
+    const list = byAuthor.get(e.pubkey);
+    if (list) list.push(e);
+    else byAuthor.set(e.pubkey, [e]);
   }
-  const out: Totals = { players: 0, sums: {}, maps: {}, updatedAt: null };
+  const out: Totals = { players: 0, sums: Object.create(null), maps: Object.create(null), updatedAt: null };
   for (const list of byAuthor.values()) {
     list.sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1));
-    const e = list.find((x) => verifyEvent(x));
-    if (!e) continue;
-    let report: Report | null = null;
-    try {
-      report = cleanReport(JSON.parse(e.content));
-    } catch {
-      report = null;
-    }
-    if (!report || empty(report)) continue;
-    out.players++;
-    out.updatedAt = Math.max(out.updatedAt ?? 0, e.created_at * 1000);
-    for (const [k, v] of Object.entries(report)) {
-      if (typeof v === 'number') out.sums[k] = (out.sums[k] ?? 0) + v;
-      else {
-        const m = (out.maps[k] ??= {});
-        for (const [ik, iv] of Object.entries(v)) m[ik] = (m[ik] ?? 0) + iv;
+    for (const e of list) {
+      if (!verifyEvent(e)) continue;
+      const report = cleanReport(tryParse(e.content));
+      if (!report) continue;
+      if (empty(report)) break;
+      out.players++;
+      out.updatedAt = Math.max(out.updatedAt ?? 0, e.created_at * 1000);
+      for (const [k, v] of Object.entries(report)) {
+        if (typeof v === 'number') out.sums[k] = (out.sums[k] ?? 0) + v;
+        else {
+          const m = (out.maps[k] ??= Object.create(null));
+          for (const [ik, iv] of Object.entries(v)) m[ik] = (m[ik] ?? 0) + iv;
+        }
       }
+      break;
     }
   }
   return out;

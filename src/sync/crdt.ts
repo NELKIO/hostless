@@ -50,13 +50,20 @@ export function lww<T>(a: Lww<T> | undefined, b: Lww<T> | undefined): Lww<T> {
 
 export const setLww = <T>(value: T, at: number = Date.now()): Lww<T> => ({ at, value });
 
+// JSON keys may shadow Object.prototype. Pass only own values to mergers and define
+// the result with fromEntries so even `__proto__` becomes an ordinary data property.
+function mergeFields<T>(a: Record<string, T>, b: Record<string, T>, merger: (key: string) => Merger<T>): Record<string, T> {
+  const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
+  return Object.fromEntries(keys.map((k) => {
+    const x = Object.hasOwn(a, k) ? a[k] : undefined;
+    const y = Object.hasOwn(b, k) ? b[k] : undefined;
+    return [k, merger(k)(x as T, y as T)];
+  }));
+}
+
 /** Merge two records key by key with `inner` (called with `undefined` for a missing side). */
 export function mapOf<T>(inner: Merger<T>): Merger<Record<string, T>> {
-  return (a = {}, b = {}) => {
-    const out: Record<string, T> = {};
-    for (const k of new Set([...Object.keys(a), ...Object.keys(b)]).values()) out[k] = inner(a[k], b[k]);
-    return sortKeys(out);
-  };
+  return (a = {}, b = {}) => mergeFields(a, b, () => inner);
 }
 
 function sortKeys<T>(o: Record<string, T>): Record<string, T> {
@@ -68,16 +75,8 @@ function sortKeys<T>(o: Record<string, T>): Record<string, T> {
  * added by a newer version survives a merge by an older one).
  */
 export function object<T extends Record<string, unknown>>(schema: { [K in keyof T]?: Merger<T[K]> }): Merger<T> {
-  return (a, b) => {
-    const out: Record<string, unknown> = {};
-    const aa = (a ?? {}) as Record<string, unknown>;
-    const bb = (b ?? {}) as Record<string, unknown>;
-    for (const k of new Set([...Object.keys(aa), ...Object.keys(bb)])) {
-      const m = (schema as Record<string, Merger<unknown> | undefined>)[k];
-      out[k] = m ? m(aa[k], bb[k]) : pickMax(aa[k], bb[k]);
-    }
-    return sortKeys(out) as T;
-  };
+  const mergers = schema as Record<string, Merger<unknown> | undefined>;
+  return (a, b) => mergeFields<unknown>(a ?? {}, b ?? {}, (k) => Object.hasOwn(mergers, k) ? mergers[k] ?? pickMax : pickMax) as T;
 }
 
 // ---------------------------------------------------------------- counters ledger
@@ -98,10 +97,10 @@ function deep(a: Counters, b: Counters, op: (x: number, y: number) => number): C
 }
 
 function combine(a: Counters, b: Counters, op: (x: number, y: number) => number): Counters {
-  const out: Counters = {};
+  const out: Counters = Object.create(null);
   for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
-    const x = a[k];
-    const y = b[k];
+    const x = Object.hasOwn(a, k) ? a[k] : undefined;
+    const y = Object.hasOwn(b, k) ? b[k] : undefined;
     if (isCounters(x) || isCounters(y)) out[k] = combine(isCounters(x) ? x : {}, isCounters(y) ? y : {}, op);
     else out[k] = op(typeof x === 'number' ? x : 0, typeof y === 'number' ? y : 0);
   }
@@ -110,7 +109,7 @@ function combine(a: Counters, b: Counters, op: (x: number, y: number) => number)
 
 /** drop zeros and empty objects: every device then holds a byte-identical ledger */
 function compact(c: Counters): Counters {
-  const out: Counters = {};
+  const out: Counters = Object.create(null);
   for (const k of Object.keys(c).sort()) {
     const v = c[k];
     if (isCounters(v)) {
@@ -142,16 +141,15 @@ export const ledger = {
     let others: Counters = {};
     for (const [d, entry] of Object.entries(l)) if (d !== device) others = deep(others, entry, (x, y) => x + y);
     const beyond = deep(totals, others, (x, y) => Math.max(0, x - y));
-    const own = deep(l[device] ?? {}, beyond, Math.max);
-    const out = { ...l };
-    if (Object.keys(own).length) out[device] = own;
-    else delete out[device];
+    const own = deep(Object.hasOwn(l, device) ? l[device] : {}, beyond, Math.max);
+    const out = { ...l, [device]: own };
+    if (!Object.keys(own).length) delete out[device];
     return sortKeys(out);
   },
   /** what `devices` contributed (e.g. this browser's share for public statistics) */
   of(l: Ledger = {}, devices: string[]): Counters {
     let sum: Counters = {};
-    for (const d of new Set(devices)) if (l[d]) sum = deep(sum, l[d], (x, y) => x + y);
+    for (const d of new Set(devices)) if (Object.hasOwn(l, d)) sum = deep(sum, l[d], (x, y) => x + y);
     return sum;
   },
   /** keep at most `limit` devices: the ones with the largest entries (same choice on every device) */
@@ -179,7 +177,8 @@ export function deviceId(app: string, storage?: { getItem(k: string): string | n
     const saved = store?.getItem(key);
     if (saved && /^[a-z0-9]{12,32}$/.test(saved)) return saved;
   } catch {
-    /* ignore */
+    // A failed read is not evidence that this device has no saved id.
+    store = null;
   }
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(12));
   const id = [...bytes].map((b) => (b % 36).toString(36)).join('');

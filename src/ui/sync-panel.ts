@@ -21,6 +21,7 @@ export class HostlessSync extends HostlessElement {
   private offSync: Unsubscribe | null = null;
   private entering = false;
   private confirming = false;
+  private unlinkFailed = false;
   private busy = false;
   private keyError = '';
   private notice = '';
@@ -38,6 +39,7 @@ export class HostlessSync extends HostlessElement {
     this.offSync?.();
     this.offSync = null;
     this._sync = next;
+    this.unlinkFailed = false;
     this.confirming = false;
     this.keyError = '';
     this.notice = '';
@@ -162,8 +164,9 @@ export class HostlessSync extends HostlessElement {
     this.confirming = false;
     this.notice = '';
     try {
-      this._sync?.unlink();
+      this.unlinkFailed = this._sync?.unlink() === false;
     } catch (error) {
+      this.unlinkFailed = true;
       report(error);
     }
     this.refresh();
@@ -295,7 +298,10 @@ export class HostlessSync extends HostlessElement {
       { attrs: { role: 'status', 'aria-live': 'polite', 'data-state': status.state } },
       el('span', { class: `badge ${cls}` }, el('span', { class: 'dot', attrs: { 'aria-hidden': 'true' } }), this.statusText(status)),
     );
-    const body = key ? this.linkedView(key, status) : this.unlinkedView();
+    const body = this.unlinkFailed ? [
+      el('p', { class: 'error', text: this.t('unlinkFailed'), attrs: { role: 'alert' } }),
+      this.button('unlink', 'retry-unlink', () => this.unlink(), 'danger'),
+    ] : key ? this.linkedView(key, status) : this.unlinkedView();
     const notice = el('p', { class: 'muted', text: this.notice, attrs: { 'aria-live': 'polite', 'data-notice': '' } });
     this.mount(el('div', { class: 'card', attrs: { part: 'card' } }, head, ...body, notice));
   }

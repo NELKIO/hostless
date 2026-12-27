@@ -18,7 +18,7 @@
  */
 import { Emitter } from '../util/emitter.js';
 import { realClock, type Clock } from '../util/timers.js';
-import { isRecord } from '../util/stable-json.js';
+import { cloneJson, isRecord } from '../util/stable-json.js';
 import { verifyValue, isPeerId, type PeerId } from '../identity.js';
 import type { Room, RoomMessage } from '../room/room.js';
 import type { Seat } from '../storage/seats.js';
@@ -62,7 +62,7 @@ export interface ReplicaOptions<T> {
   doc?: string;
   channel?: string;
   seat?: Seat<ReplicaJournal<T>> | null;
-  /** shape/permission check for ops from the network */
+  /** shape/permission check for local and received ops */
   validate?: (op: unknown, author: PeerId) => boolean;
   clock?: Clock;
   syncMs?: number;
@@ -88,8 +88,9 @@ export class Replica<T = unknown> {
   private o: { syncMs: number; batchMs: number; maxOps: number; journalOthers: number };
   private byAuthor = new Map<PeerId, Op<T>[]>();
   private pending = new Map<PeerId, Map<number, Op<T>>>();
-  /** authors whose log contains an authentic but invalid op (a cheater or an incompatible build) */
-  private blocked = new Set<PeerId>();
+  /** First authentic but invalid sequence per author. Earlier ops may still be in flight. */
+  private blockedFrom = new Map<PeerId, number>();
+  private incompleteJournal = false;
   private pendingCount = 0;
   private log: Op<T>[] = [];
   private sorted: Op<T>[] = [];
@@ -111,7 +112,12 @@ export class Replica<T = unknown> {
     this.o = { syncMs: opts.syncMs ?? 4000, batchMs: opts.batchMs ?? 30, maxOps: opts.maxOps ?? 100_000, journalOthers: opts.journalOthers ?? 5000 };
     if (this.journalSeat && this.journalSeat.peerId !== this.room.peerId) throw new Error('hostless: the seat identity must be the room identity');
     const j = this.journalSeat?.journal;
-    if (j && j.v === 1 && j.code === this.room.code && j.doc === this.doc && Array.isArray(j.ops)) this.ingest(j.ops, false);
+    if (j && j.v === 1 && j.code === this.room.code && j.doc === this.doc && Array.isArray(j.ops)) {
+      this.ingest(j.ops, false);
+      // A damaged journal or stricter options must not let us overwrite or reissue a signed op.
+      const restored = this.byAuthor.get(this.room.peerId)?.length ?? 0;
+      this.incompleteJournal = j.ops.filter((op) => op?.a === this.room.peerId).length !== restored;
+    }
     const ch = this.room.channel<Msg<T>>(this.channelName);
     this.offs.push(
       ch.on((m: RoomMessage<Msg<T>>) => this.receive(m.peer, m.data)),
@@ -170,13 +176,26 @@ export class Replica<T = unknown> {
 
   // ---------------------------------------------------------------- local ops
 
-  /** Add an op of ours. null: it could not be stored safely, so it was not applied or sent. */
-  push(op: T): Op<T> | null {
+  /** Add an op of ours. null: invalid, at capacity or unsafe to store; not applied or sent. */
+  push(input: T): Op<T> | null {
     const me = this.room.peerId;
+    if (this.incompleteJournal || this.pending.has(me) || this.blockedFrom.has(me)) {
+      this.events.emit('storage-error');
+      return null;
+    }
+    if (this.log.length + this.pendingCount >= this.o.maxOps || this.lamport >= this.o.maxOps) return null;
+    let op: T;
+    try {
+      op = cloneJson(input);
+    } catch {
+      return null;
+    }
+    if (op === undefined || !this.valid(op, me)) return null;
     const n = (this.byAuthor.get(me)?.length ?? 0) + 1;
     const l = this.lamport + 1;
     const at = this.clock.now();
     const stamped: Op<T> = { a: me, n, l, at, op, sig: this.room.identity.signValue({ doc: this.doc, a: me, n, l, at, op }) };
+    if (!this.room.fits(this.opsMessage([stamped]), this.channelName)) return null;
     if (this.journalSeat && !this.journalSeat.commit(this.journal(stamped))) {
       this.events.emit('storage-error');
       return null;
@@ -191,10 +210,7 @@ export class Replica<T = unknown> {
 
   private flush(): void {
     this.flushTimer = null;
-    while (this.outbox.length) {
-      const batch = this.outbox.splice(0, MAX_BATCH);
-      this.room.broadcast({ v: REPLICA_PROTOCOL, t: 'ops', doc: this.doc, ops: batch } satisfies Msg<T>, { channel: this.channelName });
-    }
+    while (this.outbox.length) this.sendBatch(this.outbox.splice(0, MAX_BATCH));
   }
 
   // ---------------------------------------------------------------- state
@@ -219,7 +235,7 @@ export class Replica<T = unknown> {
   }
 
   private scheduleSave(): void {
-    if (!this.journalSeat || this.saveTimer) return;
+    if (!this.journalSeat || this.incompleteJournal || this.saveTimer) return;
     this.saveTimer = this.clock.setTimeout(() => {
       this.saveTimer = null;
       this.journalSeat?.save(this.journal());
@@ -262,11 +278,31 @@ export class Replica<T = unknown> {
     );
   }
 
+  private valid(op: T, author: PeerId): boolean {
+    try {
+      return this.validate(op, author);
+    } catch {
+      return false;
+    }
+  }
+
+  /** A missing prefix has priority over a buffered tail, which anti-entropy can fetch again. */
+  private evictTail(author: PeerId): void {
+    for (const [a, buf] of this.pending) {
+      if (a === author && this.pending.size > 1) continue;
+      buf.delete(Math.max(...buf.keys()));
+      this.pendingCount--;
+      if (!buf.size) this.pending.delete(a);
+      return;
+    }
+  }
+
   /** Take ops from anywhere (network, journal); returns how many became applicable. */
   private ingest(list: unknown[], emit: boolean): number {
-    const touched = new Set<PeerId>();
+    let applied = 0;
     for (const x of list) {
-      if (!this.wellFormed(x) || this.blocked.has(x.a)) continue;
+      if (this.log.length >= this.o.maxOps) break;
+      if (!this.wellFormed(x) || x.n >= (this.blockedFrom.get(x.a) ?? Infinity)) continue;
       // no honest op can carry a clock or a number beyond the whole log's size: one that does would
       // push every replica's Lamport clock past the safe-integer range and silence everyone after it
       if (x.l > this.o.maxOps || x.n > this.o.maxOps) continue;
@@ -274,34 +310,48 @@ export class Replica<T = unknown> {
       if (x.n <= have || x.n > have + 1000) continue;
       let buf = this.pending.get(x.a);
       if (buf?.has(x.n)) continue;
-      if (this.log.length + this.pendingCount >= this.o.maxOps || this.pendingCount >= 10_000) break;
+      const gap = x.n !== have + 1;
+      const full = this.log.length + this.pendingCount >= this.o.maxOps;
+      if (gap && (full || this.pendingCount >= 10_000)) continue;
       // signature first: a forged op must never get a genuine author blocked
       if (!verifyValue(x.a, { doc: this.doc, a: x.a, n: x.n, l: x.l, at: x.at, op: x.op }, x.sig)) continue;
-      if (!this.validate(x.op, x.a)) {
-        this.blocked.add(x.a);
-        this.pendingCount -= this.pending.get(x.a)?.size ?? 0;
-        this.pending.delete(x.a);
-        touched.delete(x.a);
+      if (!this.valid(x.op, x.a)) {
+        this.blockedFrom.set(x.a, x.n);
+        if (buf) {
+          for (const n of buf.keys()) {
+            if (n >= x.n) {
+              buf.delete(n);
+              this.pendingCount--;
+            }
+          }
+          if (!buf.size) this.pending.delete(x.a);
+        }
         if (emit) this.events.emit('invalid', { author: x.a, n: x.n });
         continue;
       }
-      if (!buf) this.pending.set(x.a, (buf = new Map()));
-      buf.set(x.n, { a: x.a, n: x.n, l: x.l, at: x.at, op: x.op, sig: x.sig });
-      this.pendingCount++;
-      touched.add(x.a);
-    }
-    let applied = 0;
-    for (const a of touched) {
-      const buf = this.pending.get(a)!;
-      for (let next = (this.byAuthor.get(a)?.length ?? 0) + 1; buf.has(next); next++) {
-        const op = buf.get(next)!;
-        buf.delete(next);
-        this.pendingCount--;
-        this.accept(op);
-        applied++;
-        if (emit) this.events.emit('op', op, { mine: op.a === this.room.peerId });
+      const op = { a: x.a, n: x.n, l: x.l, at: x.at, op: x.op, sig: x.sig };
+      if (gap) {
+        if (!buf) this.pending.set(x.a, (buf = new Map()));
+        buf.set(x.n, op);
+        this.pendingCount++;
+        continue;
       }
-      if (!buf.size) this.pending.delete(a);
+      // Advance the prefix as we go: even a long journal only needs the gap window for holes.
+      if (full) this.evictTail(x.a);
+      this.accept(op);
+      applied++;
+      if (emit) this.events.emit('op', op, { mine: op.a === this.room.peerId });
+      if (buf) {
+        for (let next = x.n + 1; buf.has(next); next++) {
+          const pending = buf.get(next)!;
+          buf.delete(next);
+          this.pendingCount--;
+          this.accept(pending);
+          applied++;
+          if (emit) this.events.emit('op', pending, { mine: pending.a === this.room.peerId });
+        }
+        if (!buf.size) this.pending.delete(x.a);
+      }
     }
     return applied;
   }
@@ -313,6 +363,23 @@ export class Replica<T = unknown> {
 
   // ---------------------------------------------------------------- network
 
+  private opsMessage(ops: Op<T>[]): Msg<T> {
+    return { v: REPLICA_PROTOCOL, t: 'ops', doc: this.doc, ops };
+  }
+
+  private sendBatch(ops: Op<T>[], peer?: PeerId): void {
+    const msg = this.opsMessage(ops);
+    if (!this.room.fits(msg, this.channelName)) {
+      if (ops.length === 1) return; // a restored op from a room with a larger byte limit
+      const mid = ops.length >> 1;
+      this.sendBatch(ops.slice(0, mid), peer);
+      this.sendBatch(ops.slice(mid), peer);
+      return;
+    }
+    if (peer) this.room.send(peer, msg, { channel: this.channelName });
+    else this.room.broadcast(msg, { channel: this.channelName });
+  }
+
   private sendVec(peer?: PeerId, reply = false): void {
     const msg: Msg<T> = { v: REPLICA_PROTOCOL, t: 'vec', doc: this.doc, vec: this.vector(), ...(reply ? { reply } : {}) };
     if (peer) this.room.send(peer, msg, { channel: this.channelName });
@@ -322,12 +389,15 @@ export class Replica<T = unknown> {
   private receive(peer: PeerId, raw: unknown): void {
     if (!isRecord(raw) || raw.v !== REPLICA_PROTOCOL || raw.doc !== this.doc) return;
     if (raw.t === 'ops' && Array.isArray(raw.ops)) {
+      const hadGaps = this.hasGaps;
       const applied = this.ingest(raw.ops.slice(0, MAX_BATCH * 4), true);
       if (applied) {
         this.scheduleSave();
         this.events.emit('change');
       }
-      if (this.hasGaps) this.sendVec(peer);
+      // Ask immediately on the first gap, then leave retries to the periodic sync. A reply
+      // containing only duplicates must not cause another request for the very same ops.
+      if (!hadGaps && this.hasGaps) this.sendVec(peer);
     } else if (raw.t === 'vec' && isRecord(raw.vec)) {
       const vec = raw.vec as VersionVector;
       const missing: Op<T>[] = [];
@@ -336,7 +406,7 @@ export class Replica<T = unknown> {
         for (let k = n; k < list.length; k++) missing.push(list[k]);
       }
       for (let i = 0; i < missing.length; i += MAX_BATCH) {
-        this.room.send(peer, { v: REPLICA_PROTOCOL, t: 'ops', doc: this.doc, ops: missing.slice(i, i + MAX_BATCH) } satisfies Msg<T>, { channel: this.channelName });
+        this.sendBatch(missing.slice(i, i + MAX_BATCH), peer);
       }
       // they hold ops we lack: ask (once; a reply never asks back)
       if (!raw.reply) {

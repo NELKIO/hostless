@@ -31,7 +31,8 @@ const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export function parseCode(value: unknown, { length = ROOM_CODE_LENGTH, param = 'room' }: ParseOptions = {}): string | null {
   const text = String(value ?? '').trim();
   if (!text || text.length > 4096) return null;
-  const match = new RegExp(`(?:^|[#?&])${escape(param)}=([^&#\\s]+)`, 'i').exec(text);
+  const pattern = new RegExp(`(?:^|[#?&])${escape(param)}=([^&#\\s]*)`, 'i');
+  const match = pattern.exec(text.split('#', 2)[1] ?? '') ?? pattern.exec(text);
   let raw = match ? match[1] : text;
   try {
     raw = decodeURIComponent(raw);
@@ -69,7 +70,9 @@ export function inviteLink(code: string, { param = 'room', base, host }: { param
 
 /** The host hint of an invite link (`&host=…`), or null. */
 export function parseHostHint(value: unknown): string | null {
-  const m = /(?:^|[#?&])host=([0-9a-f]{8,64})(?:$|[&#\s])/i.exec(String(value ?? ''));
+  const text = String(value ?? '');
+  const fragment = text.split('#', 2)[1] ?? '';
+  const m = /(?:^|[#?&])host=([0-9a-f]{8,64})(?:$|[&#\s])/i.exec(/(?:^|&)(?:room|host)=/i.test(fragment) ? fragment : text);
   return m ? m[1].toLowerCase() : null;
 }
 

@@ -6,7 +6,7 @@
  *   property    room: Room | null
  *   event       hostless-room  { code, role: 'host' | 'guest', link }  (bubbles, composed)
  */
-import { formatCode, inviteLink, newRoomCode, parseRoomCode, ROOM_CODE_LENGTH } from '../code.js';
+import { formatCode, inviteLink, newRoomCode, parseHostHint, parseRoomCode, ROOM_CODE_LENGTH } from '../code.js';
 import type { PeerInfo } from '../room/room.js';
 import type { Unsubscribe } from '../util/emitter.js';
 import {
@@ -42,6 +42,7 @@ export class HostlessLobby extends HostlessElement {
 
   private mode: Mode = 'create';
   private created: string | null = null;
+  private invite: { code: string; host: string | null } | null = null;
   private joinError = '';
   private notice = '';
   private started = false;
@@ -86,6 +87,7 @@ export class HostlessLobby extends HostlessElement {
       const fromLink = href ? parseRoomCode(href, { param: this.param, length: this.codeLength }) : null;
       if (fromLink) {
         this.mode = 'join';
+        this.invite = { code: fromLink, host: parseHostHint(href) };
         this.input().value = formatCode(fromLink);
       }
     }
@@ -131,8 +133,8 @@ export class HostlessLobby extends HostlessElement {
     return this.joinInput;
   }
 
-  private link(code: string): string {
-    return inviteLink(code, { param: this.param, base: pageBase() });
+  private link(code: string, host?: string): string {
+    return inviteLink(code, { param: this.param, base: pageBase(), host });
   }
 
   private emit(detail: HostlessRoomDetail): void {
@@ -165,9 +167,12 @@ export class HostlessLobby extends HostlessElement {
       return null;
     }
     this.joinError = '';
+    // Formatting a link for display hides its host. Keep it only for that code, not a new link.
+    const host = this.invite?.code === code && !text.includes('=') ? this.invite.host : parseHostHint(text);
+    this.invite = { code, host };
     this.input().value = formatCode(code);
     this.refresh();
-    this.emit({ code, role: 'guest', link: this.link(code) });
+    this.emit({ code, role: 'guest', link: this.link(code, host ?? undefined) });
     return code;
   }
 

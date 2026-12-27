@@ -27,12 +27,12 @@ export interface SyncLike {
   readonly status: SyncStatus;
   readonly key: string | null;
   link(keyText: string): Promise<{ ok: boolean; reason?: string }>;
-  unlink(): void;
+  unlink(): void | boolean;
   syncNow(): Promise<unknown>;
   readonly events?: { on(event: 'status', listener: (status: SyncStatus) => void): Unsubscribe };
 }
 
-export const ROOM_EVENTS = ['peer-join', 'peer-leave', 'peer-away', 'peer-back', 'peer-update', 'route', 'status', 'path'] as const;
+export const ROOM_EVENTS = ['peer-join', 'peer-leave', 'peer-away', 'peer-back', 'peer-update', 'peer-restart', 'route', 'status', 'path'] as const;
 
 /** Report an error without letting it escape a callback. */
 export function report(error: unknown): void {
@@ -240,22 +240,24 @@ export abstract class HostlessElement extends Base {
   protected refresh(): void {
     if (!this.connected) return;
     try {
+      // Building a new form can detach its reused input before mount() runs.
+      const active = this.root.activeElement as HTMLElement | null;
+      const key = active?.dataset?.focus;
+      const selection = active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : null;
       this.render();
+      if (key && this.root.activeElement !== active) this.restoreFocus(key, selection);
     } catch (error) {
       report(error);
     }
   }
 
-  /** Replace the shadow content, keeping focus (and caret) on an element that is mounted again. */
   protected mount(...nodes: Child[]): void {
-    const active = this.root.activeElement as HTMLElement | null;
-    const key = active?.dataset?.focus;
-    const input = active instanceof HTMLInputElement ? active : null;
-    const selection = input ? [input.selectionStart, input.selectionEnd] : null;
     const style = document.createElement('style');
     style.textContent = BASE_CSS + this.css;
     this.root.replaceChildren(style, ...nodes.filter((n): n is Node | string => n !== null && n !== undefined && n !== false));
-    if (!key) return;
+  }
+
+  private restoreFocus(key: string, selection: (number | null)[] | null): void {
     const target = this.root.querySelector<HTMLElement>(`[data-focus="${key}"]`);
     if (!target) return;
     try {

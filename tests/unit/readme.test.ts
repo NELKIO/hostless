@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { world } from '../helpers.js';
+import { CODE, world } from '../helpers.js';
+import { inviteLink, parseRoomCode, parseHostHint } from '../../src/code.js';
 import { TurnMatch, type TurnEngine } from '../../src/sessions/turn-match.js';
 
 // The tic-tac-toe engine shown in README.md must actually work.
@@ -9,6 +10,31 @@ const source = readme.match(/const ticTacToe = (\{[\s\S]*?\n\});/)![1];
 const engine = new Function(`return (${source});`)() as TurnEngine<{ board: (number | null)[]; next: number; winner: number | null }, number>;
 
 describe('README example', () => {
+  for (const file of ['README.md', 'README.ru.md']) {
+    const text = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
+    const code = text.match(/const ticTacToe = [\s\S]*?match\.ready\(.*?\);/)![0];
+    it(`${file}: resumes the host, pins the guest and stops on a draw`, async () => {
+      const run = new Function('location', 'history', 'listSeats', 'newRoomCode', 'parseRoomCode', 'parseHostHint', 'inviteLink', 'createTurnMatch', 'console',
+        `return (async () => { ${code}\nreturn ticTacToe; })()`);
+      const location = { href: 'https://test.example/' };
+      const history = { replaceState: (_state: unknown, _title: string, url: string) => { location.href = url; } };
+      const host = '1234567890abcdef'.repeat(4);
+      const calls: unknown[] = [];
+      const open = async (o: unknown) => { calls.push(o); return { room: { peerId: host }, ready() {}, phase: 'lobby' }; };
+      const start = (role?: string) => run(location, history, () => role ? [{ room: CODE, role }] : [], () => CODE,
+        parseRoomCode, parseHostHint, (code: string, opts: object) => inviteLink(code, { base: location.href, ...opts }), open, { log() {} });
+      const example = await start();
+      expect(parseRoomCode(location.href)).toBe(CODE);
+      await start('host');
+      location.href = inviteLink(CODE, { base: location.href, host });
+      await start();
+      await start('guest');
+      expect(calls).toMatchObject([{ role: 'host', code: CODE }, { role: 'host', code: CODE },
+        { role: 'guest', code: CODE, host: host.slice(0, 16) }, { role: 'guest', code: CODE, host: host.slice(0, 16) }]);
+      expect(example.turn({ board: [0,1,0,0,1,1,1,0,0], next: 1, winner: null })).toBeNull();
+    });
+  }
+
   it('plays a full game through TurnMatch', async () => {
     const w = world();
     const a = new TurnMatch({ room: await w.join(), engine, role: 'host', clock: w.clock });

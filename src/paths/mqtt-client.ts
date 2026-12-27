@@ -108,6 +108,7 @@ export interface MqttClientOptions {
 export interface MqttEvents {
   [event: string]: unknown[];
   connect: [];
+  subscribed: [];
   close: [reason: string];
   message: [topic: string, payload: Uint8Array];
 }
@@ -118,6 +119,7 @@ export class MqttClient {
   private socket: WsLike | null = null;
   private reader = new PacketReader();
   private nextId = 1;
+  private subscriptions = new Map<number, { count: number; timer: unknown }>();
   private lastRx = 0;
   private timer: unknown = null;
   private connectTimer: unknown = null;
@@ -168,12 +170,13 @@ export class MqttClient {
   }
 
   private onPacket(p: Packet): void {
+    if (this.closed) return;
     switch (p.type) {
       case PacketType.Connack:
         if (p.body.length < 2 || p.body[1] !== 0) return this.fail(`refused (${p.body[1]})`);
         this.connected = true;
         if (this.connectTimer) this.o.clock.clearTimeout(this.connectTimer);
-        this.timer = this.o.clock.setInterval(() => this.keep(), (this.keepalive * 1000) / 3);
+        if (this.keepalive > 0) this.timer = this.o.clock.setInterval(() => this.keep(), (this.keepalive * 1000) / 3);
         this.events.emit('connect');
         return;
       case PacketType.Publish: {
@@ -190,9 +193,17 @@ export class MqttClient {
         this.events.emit('message', t[0], p.body.subarray(at));
         return;
       }
-      case PacketType.Suback:
-        if (p.body.length >= 3 && p.body[2] === 0x80) this.fail('subscription refused');
+      case PacketType.Suback: {
+        const id = (p.body[0] << 8) | p.body[1];
+        const pending = this.subscriptions.get(id);
+        if (!pending || p.flags !== 0 || p.body.length !== pending.count + 2) return this.fail('invalid SUBACK');
+        // We request QoS 0 for every topic, so no other grant is valid.
+        if (p.body.subarray(2).some((code) => code !== 0)) return this.fail('subscription refused');
+        this.o.clock.clearTimeout(pending.timer);
+        this.subscriptions.delete(id);
+        this.events.emit('subscribed');
         return;
+      }
       default:
         return;
     }
@@ -206,9 +217,14 @@ export class MqttClient {
   }
 
   subscribe(topics: string[]): void {
-    const id = this.nextId++ & 0xffff || 1;
+    if (!this.connected) return;
+    const id = this.nextId;
+    this.nextId = (id % 0xffff) + 1;
+    if (this.subscriptions.has(id)) return this.fail('subscription id still pending');
     const body = concat(u16(id), ...topics.map((t) => concat(str(t), new Uint8Array([0]))));
-    this.write(packet(PacketType.Subscribe, 2, body));
+    const timer = this.o.clock.setTimeout(() => this.fail('subscription timeout'), this.o.connectTimeoutMs ?? 10_000);
+    this.subscriptions.set(id, { count: topics.length, timer });
+    if (!this.write(packet(PacketType.Subscribe, 2, body))) this.fail('subscription write failed');
   }
 
   publish(topic: string, payload: Uint8Array): boolean {
@@ -222,6 +238,8 @@ export class MqttClient {
     this.connected = false;
     if (this.timer) this.o.clock.clearInterval(this.timer);
     if (this.connectTimer) this.o.clock.clearTimeout(this.connectTimer);
+    for (const pending of this.subscriptions.values()) this.o.clock.clearTimeout(pending.timer);
+    this.subscriptions.clear();
     try {
       this.socket?.close();
     } catch {

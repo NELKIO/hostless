@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { collect, world } from '../helpers.js';
 import { FakeNostrNetwork } from '../../src/testing/fake-nostr-relay.js';
-import { nostrPath, NostrPath } from '../../src/paths/nostr.js';
+import { nostrPath, NostrPath, type NostrPathOptions } from '../../src/paths/nostr.js';
 import { publishEvent, queryRelays } from '../../src/nostr/pool.js';
 import { signEvent, verifyEvent } from '../../src/nostr/event.js';
 import { generateSecret } from '../../src/crypto/schnorr.js';
@@ -13,7 +13,7 @@ function setup(behaviours: Record<string, object> = {}) {
   const w = world({ media: {} });
   const fake = new FakeNostrNetwork(w.clock);
   for (const url of URLS) fake.add(url, (behaviours as Record<string, object>)[url] ?? {});
-  const join = (relays = URLS, extra: object = {}) => w.join({ paths: [nostrPath({ relays, ws: fake.ws })], ...extra });
+  const join = (relays = URLS, options: NostrPathOptions = {}) => w.join({ paths: [nostrPath({ relays, ws: fake.ws, ...options })] });
   const nostrOf = (room: Room) => (room as unknown as { paths: NostrPath[] }).paths[0];
   return { w, fake, join, nostrOf };
 }
@@ -39,6 +39,18 @@ describe('nostr event utils and pool', () => {
     const res = await queryRelays({ kinds: [30078], authors: [first.pubkey], '#d': ['doc'] }, { relays: URLS, ws: fake.ws, timeoutMs: 500 });
     expect(res.reachable).toBe(2);
     expect(res.events.map((e) => e.content)).toEqual(['v2']);
+  });
+
+  it('collapses reordered event copies but keeps different copies with the same id', async () => {
+    const fake = new FakeNostrNetwork();
+    const event = signEvent(generateSecret(), { kind: 1, created_at: 1, tags: [], content: 'original' });
+    const { id, ...rest } = event;
+    fake.add(URLS[0]).stored.push(event);
+    fake.add(URLS[1]).stored.push({ id, ...rest });
+    fake.add(URLS[2]).stored.push({ ...event, content: 'different' });
+    const result = await queryRelays({ ids: [id] }, { relays: URLS, ws: fake.ws });
+    expect(result.perRelay.map((r) => r.events.length)).toEqual([1, 1, 1]);
+    expect(result.events.map((e) => e.content)).toEqual(['original', 'different']);
   });
 
   it('honours NIP-40 expiration', async () => {
@@ -136,6 +148,115 @@ describe('nostr path', () => {
     a.send(b.peerId, 'after restart');
     await w.run(20_000);
     expect(got).toEqual(['after restart']);
+  });
+
+  it.each([300, 3000])('keeps a successful hop when the original closes during a %i ms replacement dial', async (latency) => {
+    const { w, fake, join, nostrOf } = setup({ [URLS[0]]: { freezeAfterBytes: 1 } });
+    const relay = fake.get(URLS[0]);
+    const path = nostrOf(await join([relay.url]));
+    await w.run(100);
+    relay.behaviour.freezeAfterBytes = null;
+    relay.behaviour.latency = latency;
+    await w.run(1900); // watchdog started the hop at 1875 ms
+    expect(relay.stats.freezes).toBe(1);
+    relay.dropConnections();
+    relay.behaviour.latency = 2;
+    await w.run(6000);
+    expect(relay.stats.connections).toBe(2);
+    expect(relay.connections.size).toBe(1);
+    const frames: Uint8Array[] = [];
+    path.events.on('frame', (frame) => frames.push(frame));
+    const sent = Uint8Array.of(42);
+    path.send(null, sent);
+    await w.run(100);
+    expect(frames).toEqual([sent]);
+    path.close();
+    expect(relay.connections.size).toBe(0);
+  });
+
+  it.each(['stalled dial', 'failed initial REQ', 'failed replacement REQ'])('retries a %s and delivers traffic', async (failure) => {
+    const { w, fake, join, nostrOf } = setup();
+    const relay = fake.get(URLS[0]);
+    const hop = failure === 'failed replacement REQ';
+    if (hop) relay.behaviour.freezeAfterBytes = 1;
+    let attempts = 0;
+    const a = await join([relay.url], {
+      connectTimeoutMs: 1000,
+      ws: (url) => {
+        const fail = ++attempts === (hop ? 2 : 1);
+        if (fail && failure === 'stalled dial') relay.behaviour.latency = 60_000;
+        const socket = fake.ws(url);
+        relay.behaviour.latency = 2;
+        if (fail && failure !== 'stalled dial') {
+          socket.send = () => {
+            throw new Error('REQ failed');
+          };
+        }
+        return socket;
+      },
+    });
+    await w.run(100);
+    relay.behaviour.freezeAfterBytes = null;
+    const b = await join([relay.url]);
+    const got = collect(b);
+    await w.run(8000);
+    expect(attempts).toBe(hop ? 3 : 2);
+    expect(nostrOf(a).up).toBe(true);
+    expect(a.send(b.peerId, 'recovered')).toBe(true);
+    await w.run(3000);
+    expect(got).toEqual(['recovered']);
+    expect(relay.connections.size).toBe(2);
+  });
+
+  it('includes a recovered relay in discovery even with enough never-frozen relays', async () => {
+    const { w, fake, join } = setup({ [URLS[0]]: { freezeAfterBytes: 1 } });
+    const relay = fake.get(URLS[0]);
+    await join();
+    await w.run(100);
+    expect(relay.stats.freezes).toBe(1);
+    relay.behaviour.freezeAfterBytes = null;
+    await w.run(2500);
+    expect(relay.stats.connections).toBe(2);
+    const before = relay.stats.events;
+    await w.run(6000);
+    expect(relay.stats.events).toBeGreaterThan(before);
+  });
+
+  it('leaves standby relays idle when one healthy relay meets maxRelays', async () => {
+    const { w, fake, join } = setup();
+    await join(URLS, { maxRelays: 1 });
+    await w.run(7000);
+    expect(URLS.map((url) => fake.get(url).connections.size)).toEqual([1, 0, 0]);
+  });
+
+  it.each([
+    { name: 'shorter list', a: URLS.slice(0, 2), b: [URLS[1]], fanout: 2, down: false },
+    { name: 'reordered list with an unavailable relay', a: URLS, b: [URLS[2], URLS[1]], fanout: 1, down: true },
+  ])('delivers both ways despite misleading hints from a $name', async ({ a, b, fanout, down }) => {
+    const { w, join } = setup({ [URLS[1]]: { down } });
+    const first = await join(a, { fanout });
+    const second = await join(b, { fanout });
+    const got = collect(second);
+    const back = collect(first);
+    await w.run(6000);
+    expect(first.send(second.peerId, 'forward')).toBe(true);
+    expect(second.send(first.peerId, 'reverse')).toBe(true);
+    await w.run(10_000);
+    expect(got).toEqual(['forward']);
+    expect(back).toEqual(['reverse']);
+  });
+
+  it('uses the hinted relay and rotates the other fanout slot across the remaining relays', async () => {
+    const { w, fake, join, nostrOf } = setup();
+    const path = nostrOf(await join());
+    await w.run(100);
+    const before = URLS.map((url) => fake.get(url).stats.events);
+    for (let i = 0; i < 4; i++) {
+      path.setPeerHint('peer', 2); // a fresh hello must not reset the rotation
+      path.send('peer', Uint8Array.of(i));
+    }
+    await w.run(100);
+    expect(URLS.map((url, i) => fake.get(url).stats.events - before[i])).toEqual([2, 4, 2]);
   });
 
   it('reaches peers that share only some relays', async () => {

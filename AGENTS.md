@@ -10,11 +10,11 @@ counters.
 |---|---|
 | players take turns, rules are deterministic | `createTurnMatch({ app, code, role, engine })` |
 | everyone acts at once on a shared document / board | `createReplica({ app, code, validate })` |
-| one player's page should decide (hidden info, many players, heavy rules) | `createHostAuthority({ app, code, role, engine })` |
+| one player's page should decide (state and actions are public to seated guests) | `createHostAuthority({ app, code, role, engine })` |
 | just messages between peers (chat, cursors, custom protocol) | `joinRoom({ app, code })` → `room.channel(name)` |
 | progress on several devices | `createDeviceSync({ app, store, merge })` + `crdt` |
 | global numbers (players, games played) | `createPublicStats({ app, report })` |
-| room creation / invite UI | `hostless/ui`: `<hostless-lobby>` emits `hostless-room` {code, role} |
+| room creation / invite UI | `hostless/ui`: `<hostless-lobby>` emits `hostless-room` {code, role, link} — pass `host: parseHostHint(link)` for guests |
 
 ## Rules that avoid bugs
 

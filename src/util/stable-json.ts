@@ -21,7 +21,7 @@ function write(value: unknown, stack: Set<object>): string {
       if (stack.has(value)) throw new TypeError('stableJson: cycle');
       stack.add(value);
       try {
-        if (Array.isArray(value)) return `[${value.map((item) => (item === undefined ? 'null' : write(item, stack))).join(',')}]`;
+        if (Array.isArray(value)) return `[${Array.from(value, (item) => write(item, stack)).join(',')}]`;
         const toJSON = (value as { toJSON?: () => unknown }).toJSON;
         if (typeof toJSON === 'function') return write(toJSON.call(value), stack);
         const keys = Object.keys(value).sort();

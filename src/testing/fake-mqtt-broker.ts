@@ -11,6 +11,10 @@ export interface BrokerBehaviour {
   down?: boolean;
   /** CONNACK with this return code (e.g. 5 = not authorized) */
   refuseCode?: number;
+  /** SUBACK results in topic order (default: grant QoS 0 to every topic) */
+  subackCodes?: readonly number[];
+  /** accept the subscription without acknowledging it */
+  ignoreSuback?: boolean;
   /** freeze each connection after this many bytes */
   freezeAfterBytes?: number | null;
   latency?: number;
@@ -61,7 +65,7 @@ class BrokerConnection {
 export class FakeMqttBroker {
   behaviour: BrokerBehaviour;
   readonly connections = new Set<BrokerConnection>();
-  readonly stats = { connects: 0, publishes: 0, delivered: 0 };
+  readonly stats = { connects: 0, publishes: 0, delivered: 0, pings: 0 };
 
   constructor(
     readonly url: string,
@@ -95,15 +99,16 @@ export class FakeMqttBroker {
         case PacketType.Subscribe: {
           const id = p.body.subarray(0, 2);
           let at = 2;
-          const codes: number[] = [];
+          const codes = this.behaviour.subackCodes;
+          let count = 0;
           while (at < p.body.length) {
             const t = readStr(p.body, at);
             if (!t) break;
-            conn.subs.add(t[0]);
+            if (!codes || codes[count] === 0) conn.subs.add(t[0]);
             at = t[1] + 1;
-            codes.push(0);
+            count++;
           }
-          conn.push(packet(PacketType.Suback, 0, concat(id, new Uint8Array(codes))));
+          if (!this.behaviour.ignoreSuback) conn.push(packet(PacketType.Suback, 0, concat(id, codes ? new Uint8Array(codes) : new Uint8Array(count))));
           break;
         }
         case PacketType.Publish: {
@@ -126,6 +131,7 @@ export class FakeMqttBroker {
           break;
         }
         case PacketType.Pingreq:
+          this.stats.pings++;
           if (!this.behaviour.ignorePings) conn.push(packet(PacketType.Pingresp, 0));
           break;
         case PacketType.Disconnect:

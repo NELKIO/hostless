@@ -32,6 +32,7 @@ export class HostlessNetcheck extends HostlessElement {
   async run(): Promise<NetworkReport | null> {
     if (this.running) return null;
     this.running = true;
+    this.result = null;
     this.failure = null;
     this.refresh();
     try {

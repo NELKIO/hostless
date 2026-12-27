@@ -64,6 +64,7 @@ const en = {
   keyHint: 'Open this link on your other device.',
   syncNow: 'Sync now',
   unlink: 'Unlink',
+  unlinkFailed: 'Could not remove the saved key. Retry before reloading this page.',
   unlinkConfirm: 'Unlink this device? Progress stays here.',
   // netcheck
   check: 'Check connection',
@@ -151,6 +152,7 @@ const ru: Record<StringKey, string> = {
   keyHint: 'Откройте эту ссылку на другом устройстве.',
   syncNow: 'Синхронизировать',
   unlink: 'Отвязать',
+  unlinkFailed: 'Не удалось удалить сохранённый ключ. Повторите попытку до перезагрузки страницы.',
   unlinkConfirm: 'Отвязать это устройство? Прогресс здесь сохранится.',
   check: 'Проверить соединение',
   checking: 'Проверяем…',

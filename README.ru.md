@@ -13,7 +13,7 @@ WebRTC, когда он работает · публичные ретрансл�
 [![CI](https://img.shields.io/github/actions/workflow/status/NELKIO/hostless/ci.yml?branch=main&label=CI&logo=github)](https://github.com/NELKIO/hostless/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/hostless?color=cb3837&logo=npm)](https://www.npmjs.com/package/hostless)
 [![downloads](https://img.shields.io/npm/dm/hostless?color=blue)](https://www.npmjs.com/package/hostless)
-[![tests](https://img.shields.io/badge/tests-190%20%2B%208%20e2e-brightgreen)](docs/testing.md)
+[![tests](https://img.shields.io/badge/tests-unit%20%2B%20integration%20%2B%20e2e-brightgreen)](docs/testing.md)
 [![size](https://img.shields.io/badge/core-35%20KB%20gzip-informational)](#установка)
 [![license](https://img.shields.io/github/license/NELKIO/hostless?color=lightgrey)](LICENSE)
 [![stars](https://img.shields.io/github/stars/NELKIO/hostless?style=flat&color=yellow)](https://github.com/NELKIO/hostless/stargazers)
@@ -111,12 +111,12 @@ npm i hostless
 ## Полная пошаговая игра
 
 ```js
-import { createTurnMatch, newRoomCode, parseRoomCode, inviteLink } from 'hostless';
+import { createTurnMatch, newRoomCode, parseRoomCode, parseHostHint, inviteLink, listSeats } from 'hostless';
 
-// 1. Ваши правила — пять чистых функций. hostless выполняет их на каждом устройстве и проверяет каждый ход.
+// 1. Ваши правила — четыре чистые функции. hostless выполняет их на каждом устройстве и проверяет каждый ход.
 const ticTacToe = {
   setup: (lineups, { seed }) => ({ board: Array(9).fill(null), next: parseInt(seed[0], 16) % 2 }),
-  turn: (s) => (s.winner != null || s.board.every(Boolean) ? null : s.next),
+  turn: (s) => (s.winner != null || s.board.every((c) => c !== null) ? null : s.next),
   apply: (s, seat, cell) => {
     if (s.board[cell] !== null) return null; // недопустимый ход отклоняется везде
     const board = s.board.with(cell, seat);
@@ -129,23 +129,29 @@ const ticTacToe = {
 // 2. Комната: создатель — хост, по ссылке заходит гость.
 const joining = parseRoomCode(location.href);
 const code = joining ?? newRoomCode();
-
+const app = { id: 'my-tic-tac-toe', protocol: 1 };
+const savedHost = listSeats(app.id).some((s) => s.room === code && s.role === 'host');
+const role = !joining || savedHost ? 'host' : 'guest';
 const match = await createTurnMatch({
-  app: { id: 'my-tic-tac-toe', protocol: 1 },
-  code,
-  role: joining ? 'guest' : 'host',
+  app, code, role,
+  host: role === 'guest' ? parseHostHint(location.href) : null,
   engine: ticTacToe,
 });
-if (!joining) console.log('Приглашение:', inviteLink(code, { host: match.room.peerId }));
-match.ready({ name: 'Аня' });
+if (role === 'host') {
+  const link = inviteLink(code, { host: match.room.peerId });
+  history.replaceState(history.state, '', link);
+  console.log('Приглашение:', link);
+}
+if (match.phase === 'lobby') match.ready({ name: 'Аня' });
 
 // 3. Игра.
 match.on('change', () => render(match.state, match.myTurn));
+render(match.state, match.myTurn);
 match.on('result', (r) => alert(r.draw ? 'Ничья' : r.winner === match.mySeat ? 'Победа' : 'Поражение'));
 board.onclick = (e) => match.move(Number(e.target.dataset.cell)); // false, если не ваш ход или ход недопустим
 ```
 
-Это весь сетевой код. Перезагрузите страницу посреди партии — она продолжится.
+Это весь сетевой код. При доступных хранилище и Web Locks (`match.seat?.persistent`) партия продолжится после перезагрузки в том же браузере.
 
 ## Что будет, если…
 
@@ -170,7 +176,7 @@ board.onclick = (e) => match.move(Number(e.target.dataset.cell)); // false, ес
 |---|---|---|
 | **`TurnMatch`** | шахматы, карты, дуэли, крестики-нолики | 2–N мест, детерминированный движок на каждом устройстве, подписанные ходы, журнал до отправки, восстановление, почтовый ящик |
 | **`Replica`** | кооперативные поля, общий холст, списки | подписанный лог операций, причинная доставка, анти-энтропия, одинаковый порядок везде, кешированная свёртка |
-| **`HostAuthority`** | скрытая информация, много игроков, тяжёлые правила | хост проверяет каждое действие, гости держат теневую копию и сверяют хеш |
+| **`HostAuthority`** | игры с контролем хоста, общим состоянием и открытыми действиями | хост проверяет каждое действие, гости держат теневую копию и сверяют хеш |
 
 ```js
 import { createReplica } from 'hostless';
@@ -194,8 +200,10 @@ const sync = createDeviceSync({
   store: { read: () => save, write: (next) => persist(next) },
   merge: (local, remotes) => ({ xp: remotes.reduce((l, r) => ledger.merge(l, r.xp), local.xp) }),
 });
-await sync.link(DeviceSync.newKey());                    // первое устройство; следующему — ссылку `#sync=KEY`
-save = { xp: ledger.record(save.xp, me, { xp: 120 }) };   // офлайн-прогресс двух устройств складывается
+// Только на первом устройстве. На другом передайте исходный ключ или ссылку #sync=KEY.
+if (!sync.key && !(await sync.link(DeviceSync.newKey())).ok) throw Error('Could not link');
+await persist({ xp: ledger.record(save.xp, me, { xp: 120 }) }); // persist также обновляет save
+await sync.syncNow();
 ```
 
 А ещё **`PublicStats`** — каждый браузер публикует свои числа, любой может их сложить — и
@@ -246,14 +254,14 @@ Trystero отлично делает своё дело — hostless исполь
 
 ## Качество
 
-- **190 модульных и интеграционных тестов** на имитациях сети, релеев и брокеров с ручными часами:
+- **Модульные и интеграционные тесты** на имитациях сети, релеев и брокеров с ручными часами:
   фаззинг link при 40 % потерь, дублях и перестановках; свойства CRDT проверяются генеративно; каждая
   сессия — через сбои, перезагрузки, подделки и несовпадения версий.
-- **8 браузерных сценариев** в двух изолированных профилях Chromium с настоящим WebRTC: прямой канал,
+- **Браузерные сценарии** в двух изолированных профилях Chromium с настоящим WebRTC: прямой канал,
   только Nostr, только MQTT, WebRTC убит посреди матча, перезагрузка посреди матча, итог из почтового
   ящика, кооперативный холст, синхронизация устройств — на локальных серверах в CI и через
   **публичную инфраструктуру** командой `npm run test:live`.
-- Независимое ревью; каждая находка исправлена и закрыта регрессионным тестом.
+- Регрессионные тесты по итогам независимых ревью проверяют перезагрузки, одновременные изменения и частичные отказы сети.
 
 ## Ограничения
 

@@ -65,7 +65,7 @@ export function checkNostrRelay(url: string, ws: WsFactory = defaultWsFactory, t
     const timer = setTimeout(() => done(res.connectMs === null ? 'no connection' : 'no echo'), timeoutMs);
     const topic = randomHex(16);
     const sub = `hlcheck${randomHex(4)}`;
-    let sentAt = 0;
+    let sentAt: number | null = null;
     try {
       socket = ws(url);
     } catch (e) {
@@ -76,10 +76,10 @@ export function checkNostrRelay(url: string, ws: WsFactory = defaultWsFactory, t
       res.connectMs = elapsed(t0);
       socket!.send(JSON.stringify(['REQ', sub, { kinds: [25050], '#t': [topic], limit: 0 }]));
       const ev = signEvent(generateSecret(), { kind: 25050, created_at: Math.floor(Date.now() / 1000), tags: [['t', topic]], content: 'hostless connection check' });
-      sentAt = performance.now();
       // give the subscription a moment to register on the relay
       setTimeout(() => {
         try {
+          sentAt = performance.now();
           socket!.send(JSON.stringify(['EVENT', ev]));
         } catch {
           /* closed */
@@ -94,8 +94,8 @@ export function checkNostrRelay(url: string, ws: WsFactory = defaultWsFactory, t
         return;
       }
       if (!Array.isArray(m)) return;
-      if (m[0] === 'EVENT' && m[1] === sub) {
-        res.echoMs = Math.max(0, elapsed(sentAt) - 300);
+      if (m[0] === 'EVENT' && m[1] === sub && sentAt !== null) {
+        res.echoMs = elapsed(sentAt);
         done(null);
       } else if (m[0] === 'OK' && m[2] === false) done(`refused: ${String(m[3] ?? '')}`);
       else if (m[0] === 'CLOSED' && m[1] === sub) done(`subscription closed: ${String(m[2] ?? '')}`);
@@ -111,7 +111,7 @@ export function checkMqttBroker(url: string, ws: WsFactory = defaultWsFactory, t
     const res: EndpointResult = { url, ok: false, connectMs: null, echoMs: null, error: null };
     const client = new MqttClient(url, { clientId: `hlcheck${randomHex(6)}`, ws, clock: realClock, connectTimeoutMs: timeoutMs });
     const topic = `hostless/check/${randomHex(8)}`;
-    let sentAt = 0;
+    let sentAt: number | null = null;
     let finished = false;
     const done = (error: string | null) => {
       if (finished) return;
@@ -126,13 +126,13 @@ export function checkMqttBroker(url: string, ws: WsFactory = defaultWsFactory, t
     client.events.on('connect', () => {
       res.connectMs = elapsed(t0);
       client.subscribe([topic]);
-      setTimeout(() => {
-        sentAt = performance.now();
-        client.publish(topic, new Uint8Array([1, 2, 3]));
-      }, 300);
+    });
+    client.events.on('subscribed', () => {
+      sentAt = performance.now();
+      client.publish(topic, new Uint8Array([1, 2, 3]));
     });
     client.events.on('message', (t) => {
-      if (t !== topic) return;
+      if (t !== topic || sentAt === null) return;
       res.echoMs = elapsed(sentAt);
       done(null);
     });
@@ -147,20 +147,24 @@ export function classifyNat(candidates: string[]): NatType {
   if (!candidates.length) return 'blocked';
   if (!srflx.length) return host.length ? 'unknown' : 'blocked';
   // "candidate:… 1 udp 1677729535 203.0.113.7 54321 typ srflx raddr 192.168.1.2 rport 50000"
-  const mapped = srflx.map((c) => {
-    const parts = c.split(' ');
-    return { ip: parts[4], port: parts[5], rport: c.match(/ rport (\d+)/)?.[1] };
-  });
-  if (mapped.some((m) => host.some((h) => h.split(' ')[4] === m.ip))) return 'open';
-  // the same local port mapped to different public ports for different servers: symmetric NAT
-  const byLocal = new Map<string, Set<string>>();
-  for (const m of mapped) {
-    const k = m.rport ?? '?';
-    if (!byLocal.has(k)) byLocal.set(k, new Set());
-    byLocal.get(k)!.add(`${m.ip}:${m.port}`);
+  const hostIps = new Set(host.map((c) => c.split(/\s+/)[4]));
+  const byLocal = new Map<string, string>();
+  let nat: NatType = 'unknown';
+  for (const c of srflx) {
+    const [, , protocol, , ip, port] = c.split(/\s+/);
+    if (hostIps.has(ip)) return 'open';
+    // Only repeated observations of the same local socket tell us how its mapping varies.
+    const raddr = c.match(/ raddr (\S+)/)?.[1];
+    const rport = Number(c.match(/ rport (\d+)(?: |$)/)?.[1]);
+    if (!raddr || raddr === '0.0.0.0' || raddr === '::' || !rport || rport > 65535) continue;
+    const local = `${protocol} ${raddr} ${rport}`;
+    const mapped = `${ip} ${port}`;
+    const previous = byLocal.get(local);
+    if (previous === undefined) byLocal.set(local, mapped);
+    else if (previous !== mapped) nat = 'symmetric';
+    else if (nat === 'unknown') nat = 'cone';
   }
-  if ([...byLocal.values()].some((s) => s.size > 1)) return 'symmetric';
-  return mapped.length > 1 ? 'cone' : 'unknown';
+  return nat;
 }
 
 export function gatherCandidates(stun: readonly string[], rtc: typeof RTCPeerConnection, timeoutMs = 5000): Promise<string[]> {

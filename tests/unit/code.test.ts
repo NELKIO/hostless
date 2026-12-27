@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ALPHABET, formatCode, formatSyncKey, inviteLink, newRoomCode, newSyncKey, parseRoomCode, parseSyncKey } from '../../src/code.js';
+import { ALPHABET, formatCode, formatSyncKey, inviteLink, newRoomCode, newSyncKey, parseRoomCode, parseSyncKey, parseHostHint } from '../../src/code.js';
 import { ManualClock } from '../../src/util/timers.js';
 import { Emitter } from '../../src/util/emitter.js';
 import { backoff, BoundedSet } from '../../src/util/backoff.js';
@@ -41,6 +41,15 @@ describe('room codes', () => {
     expect(parseSyncKey(formatSyncKey(key))).toBe(key);
     expect(parseSyncKey(`https://a.b/#sync=${key}`)).toBe(key);
     expect(parseSyncKey(key.slice(1))).toBeNull();
+  });
+
+  it('prefers the new invitation over stale query parameters', () => {
+    const base = `https://a.b/?room=ABCDEFGHJK&host=12345678&sync=${'A'.repeat(32)}`;
+    const link = inviteLink('MNPQRSTUVW', { base, host: 'abcd1234' });
+    expect(parseRoomCode(link)).toBe('MNPQRSTUVW');
+    expect(parseHostHint(link)).toBe('abcd1234');
+    expect(parseHostHint(inviteLink('MNPQRSTUVW', { base }))).toBeNull();
+    expect(parseSyncKey(inviteLink('B'.repeat(32), { base, param: 'sync' }))).toBe('B'.repeat(32));
   });
 
   it('builds invite links in the fragment', () => {

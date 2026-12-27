@@ -64,6 +64,137 @@ describe('turn match', () => {
     expect(a.everyoneHasIt).toBe(true);
   });
 
+  it('waits for the agreed lineup before the first move, even in a start listener', async () => {
+    const w = world({ media: { direct: { direct: true, latency: 15 } } });
+    const engine = raceTo(3, 2);
+    const a = new TurnMatch({ room: await w.join(), engine, role: 'host', clock: w.clock });
+    const b = new TurnMatch({ room: await w.join(), engine, role: 'guest', clock: w.clock });
+    const moves: boolean[] = [];
+    a.on('start', () => moves.push(a.move(1)));
+    await w.run(1000);
+    a.ready({ ok: true });
+    const team = { ok: true, name: 'first' } as const;
+    b.ready(team);
+    await w.run(5);
+    const revised = { ...team, name: 'second' };
+    b.ready(revised);
+    await w.run(1000);
+    expect(b.matchId).toBe(a.matchId);
+    expect(moves).toEqual([true]);
+    expect(b.history).toEqual(a.history);
+  });
+
+  it('validates local moves, accepts zero states, and emits a guest start move only once', async () => {
+    const w = world();
+    const engine: TurnEngine<number, number> = {
+      setup: () => 1, turn: (s) => s ? 1 : null, validateMove: (m) => m === 1,
+      apply: () => 0, result: (s) => s ? null : { winner: 1 },
+    };
+    const a = new TurnMatch({ room: await w.join(), engine, role: 'host', clock: w.clock });
+    const b = new TurnMatch({ room: await w.join(), engine, role: 'guest', clock: w.clock });
+    const seen: number[] = [];
+    const accepted: boolean[] = [];
+    b.on('move', (e) => seen.push(e.index));
+    b.on('start', () => accepted.push(b.move(2), b.move(1)));
+    a.ready({}); b.ready({});
+    await w.run(2000);
+    expect(accepted).toEqual([false, true]);
+    expect(seen).toEqual([0]);
+    expect(a.state).toBe(0);
+    expect(b.state).toBe(0);
+  });
+
+  it('resends a saved quit on reconnect and ignores later gameplay', async () => {
+    const w = world();
+    const { a, b, rb, seatB } = await pair(w, { seats: true });
+    a.ready({ name: 'A' }); b.ready({ name: 'B' });
+    await w.run(2000);
+    for (const medium of ['direct', 'relay']) w.net.freeze(medium, rb.peerId);
+    b.leave({ quit: true });
+    if (a.myTurn) expect(a.move(0)).toBe(true);
+    crash(rb);
+    await w.run(1000);
+    const b2 = new TurnMatch({ room: await w.join({ identity: seatB!.identity }), engine: ticTacToe(), role: 'guest', seat: seatB, clock: w.clock });
+    for (const medium of ['direct', 'relay']) w.net.freeze(medium, rb.peerId, false);
+    await w.run(6500);
+    expect(a.stopReason).toBe('quit');
+    expect(b2.stopReason).toBe('quit');
+    expect(b2.history).toHaveLength(0);
+  });
+
+  it('recovers large histories in transferable batches and snapshots mutable moves', async () => {
+    const w = world();
+    const engine: TurnEngine<number, { data: string }> = {
+      setup: () => 0, turn: () => 0, apply: (s) => s + 1, result: () => null,
+    };
+    const opts = { link: { maxMessageBytes: 1500 } };
+    const a = new TurnMatch({ room: await w.join(opts), engine, role: 'host', clock: w.clock });
+    const b = new TurnMatch({ room: await w.join(opts), engine, role: 'guest', clock: w.clock });
+    a.ready({}); b.ready({});
+    await w.run(2000);
+    b.destroy();
+    const m = { data: 'x'.repeat(650) };
+    for (let i = 0; i < 4; i++) expect(a.move(m)).toBe(true);
+    m.data = 'edited';
+    expect(a.move({ data: 'x'.repeat(1600) })).toBe(false);
+    const again = new TurnMatch({ room: b.room, engine, role: 'guest', clock: w.clock });
+    again.ready({});
+    await w.run(9000);
+    expect(again.state).toBe(4);
+    expect(again.history).toEqual(a.history);
+  });
+
+  it('refuses oversized lineups or a combined header that cannot be sent', async () => {
+    const w = world();
+    const opts = { link: { maxMessageBytes: 1200 } };
+    const engine: TurnEngine<number, number, string> = { setup: () => 1, turn: () => 0, apply: () => 0, result: () => null };
+    const a = new TurnMatch({ room: await w.join(opts), engine, role: 'host', clock: w.clock });
+    const b = new TurnMatch({ room: await w.join(opts), engine, role: 'guest', clock: w.clock });
+    const errors: string[] = [];
+    a.on('incompatible', ({ reason }) => errors.push(reason));
+    expect(a.ready('x'.repeat(1500))).toBe(false);
+    expect(a.ready('x'.repeat(500))).toBe(true);
+    expect(b.ready('y'.repeat(500))).toBe(true);
+    await w.run(2000);
+    expect(a.matchId).toBeNull();
+    expect(errors).toContain('match header too large');
+    expect(a.ready('small')).toBe(true);
+    await w.run(1000);
+    expect(a.phase).toBe('playing');
+    expect(b.matchId).toBe(a.matchId);
+  });
+
+  it('keeps an unsettled result retryable after a failed settlement write', async () => {
+    const w = world();
+    const { a, b, storeA, seatA } = await pair(w, { seats: true });
+    a.ready({ name: 'A' }); b.ready({ name: 'B' });
+    await w.run(2000);
+    await playOut(w, [a, b]);
+    let errors = 0;
+    a.on('storage-error', () => errors++);
+    storeA.failWrites = true;
+    a.settle();
+    expect(errors).toBe(1);
+    expect(a.settled).toBe(false);
+    expect(seatA!.settled).toBe(false);
+    storeA.failWrites = false;
+    a.settle();
+    expect(a.settled).toBe(true);
+    expect(seatA!.settled).toBe(true);
+  });
+
+  it('checks mailbox expiry even on a relay that retained the event', async () => {
+    const w = world();
+    const a = await w.join();
+    const b = await w.join();
+    const options = { secrets: a.secrets, now: () => w.clock.now(), ttlMs: 2000 };
+    const event = new Mailbox({ ...options, identity: a.identity }).seal('key', 123, [b.peerId]);
+    const box = new Mailbox({ ...options, identity: b.identity });
+    expect(box.open(event, a.peerId, 'key')).toBe(123);
+    await w.run(2000);
+    expect(box.open(event, a.peerId, 'key')).toBeUndefined();
+  });
+
   it('rejects illegal and out-of-turn moves', async () => {
     const w = world();
     const { a, b } = await pair(w);
@@ -256,6 +387,31 @@ describe('turn match', () => {
     expect(results).toHaveLength(1);
   });
 
+  it('does not rejoin a discarded three-seat proposal relayed after a lineup change', async () => {
+    const w = world({ media: { direct: { direct: true, latency: 15 } } });
+    const engine = raceTo(3, 3);
+    const rooms = [await w.join(), await w.join(), await w.join()];
+    const matches = rooms.map((room, i) => new TurnMatch({ room, engine, seats: 3, role: i ? 'guest' : 'host', clock: w.clock }));
+    await w.run(1000);
+    const proposals: unknown[] = [];
+    rooms[1].channel<{ t: string }>('tm').on(({ peer, data }) => {
+      if (peer === rooms[0].peerId && data.t === 'state') proposals.push(data);
+    });
+    for (const m of matches) m.ready({ ok: true });
+    await w.run(5);
+    matches[2].ready(null);
+    await w.run(500);
+    expect(proposals.length).toBeGreaterThan(0);
+    expect(matches[1].matchId).toBeNull();
+    rooms[2].send(rooms[1].peerId, proposals[0], { channel: 'tm' });
+    await w.run(200);
+    expect(matches[1].matchId).toBeNull();
+    matches[2].ready({ ok: true });
+    await w.run(2000);
+    expect(matches.map((m) => m.phase)).toEqual(['playing', 'playing', 'playing']);
+    expect(new Set(matches.map((m) => m.matchId)).size).toBe(1);
+  });
+
   it('plays with three seats', async () => {
     const w = world();
     const rooms = [await w.join(), await w.join(), await w.join()];
@@ -300,6 +456,8 @@ describe('turn match', () => {
     b3.on('result', (r) => seen3.push(r.settled));
     await w.run(2000);
     expect(b3.settled).toBe(true);
-    expect(seen3).toEqual([true]);
+    // A settled result has already been awarded; the state remains queryable without a second event.
+    expect(b3.result).toEqual(b.result);
+    expect(seen3).toEqual([]);
   });
 });

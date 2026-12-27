@@ -13,7 +13,7 @@ WebRTC when it works · public relays when it doesn't · matches that survive re
 [![CI](https://img.shields.io/github/actions/workflow/status/NELKIO/hostless/ci.yml?branch=main&label=CI&logo=github)](https://github.com/NELKIO/hostless/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/hostless?color=cb3837&logo=npm)](https://www.npmjs.com/package/hostless)
 [![downloads](https://img.shields.io/npm/dm/hostless?color=blue)](https://www.npmjs.com/package/hostless)
-[![tests](https://img.shields.io/badge/tests-190%20%2B%208%20e2e-brightgreen)](docs/testing.md)
+[![tests](https://img.shields.io/badge/tests-unit%20%2B%20integration%20%2B%20e2e-brightgreen)](docs/testing.md)
 [![size](https://img.shields.io/badge/core-35%20KB%20gzip-informational)](#install)
 [![license](https://img.shields.io/github/license/NELKIO/hostless?color=lightgrey)](LICENSE)
 [![stars](https://img.shields.io/github/stars/NELKIO/hostless?style=flat&color=yellow)](https://github.com/NELKIO/hostless/stargazers)
@@ -110,12 +110,12 @@ No build step? Import the browser bundle (Trystero, used for WebRTC, loads lazil
 ## A complete turn-based game
 
 ```js
-import { createTurnMatch, newRoomCode, parseRoomCode, inviteLink } from 'hostless';
+import { createTurnMatch, newRoomCode, parseRoomCode, parseHostHint, inviteLink, listSeats } from 'hostless';
 
-// 1. Your rules: five pure functions. hostless runs them on every device and verifies each move.
+// 1. Your rules: four pure functions. hostless runs them on every device and verifies each move.
 const ticTacToe = {
   setup: (lineups, { seed }) => ({ board: Array(9).fill(null), next: parseInt(seed[0], 16) % 2 }),
-  turn: (s) => (s.winner != null || s.board.every(Boolean) ? null : s.next),
+  turn: (s) => (s.winner != null || s.board.every((c) => c !== null) ? null : s.next),
   apply: (s, seat, cell) => {
     if (s.board[cell] !== null) return null; // illegal → rejected everywhere
     const board = s.board.with(cell, seat);
@@ -128,23 +128,29 @@ const ticTacToe = {
 // 2. A room: the creator hosts, the link joins.
 const joining = parseRoomCode(location.href);
 const code = joining ?? newRoomCode();
-
+const app = { id: 'my-tic-tac-toe', protocol: 1 };
+const savedHost = listSeats(app.id).some((s) => s.room === code && s.role === 'host');
+const role = !joining || savedHost ? 'host' : 'guest';
 const match = await createTurnMatch({
-  app: { id: 'my-tic-tac-toe', protocol: 1 },
-  code,
-  role: joining ? 'guest' : 'host',
+  app, code, role,
+  host: role === 'guest' ? parseHostHint(location.href) : null,
   engine: ticTacToe,
 });
-if (!joining) console.log('Invite:', inviteLink(code, { host: match.room.peerId }));
-match.ready({ name: 'Ann' });
+if (role === 'host') {
+  const link = inviteLink(code, { host: match.room.peerId });
+  history.replaceState(history.state, '', link);
+  console.log('Invite:', link);
+}
+if (match.phase === 'lobby') match.ready({ name: 'Ann' });
 
 // 3. Play.
 match.on('change', () => render(match.state, match.myTurn));
+render(match.state, match.myTurn);
 match.on('result', (r) => alert(r.draw ? 'Draw' : r.winner === match.mySeat ? 'You won' : 'You lost'));
 board.onclick = (e) => match.move(Number(e.target.dataset.cell)); // false if not your turn / illegal
 ```
 
-That is all the network code. Reload the page mid-game — it resumes. *(This exact engine is executed by the test suite.)*
+That is all the network code. Reload in the same browser to resume when storage and Web Locks are available (`match.seat?.persistent`). *(This exact engine is executed by the test suite.)*
 
 ## What happens when…
 
@@ -169,7 +175,7 @@ That is all the network code. Reload the page mid-game — it resumes. *(This ex
 |---|---|---|
 | **`TurnMatch`** | chess, cards, duels, tic-tac-toe | 2–N seats, deterministic engine on every device, signed moves, write-ahead journal, restore, mailbox |
 | **`Replica`** | co-op boards, shared canvases, lists | signed op log, causal delivery, anti-entropy, the same total order everywhere, cached fold |
-| **`HostAuthority`** | hidden information, many players, heavy rules | the host validates every action; guests keep a shadow copy and verify by hash |
+| **`HostAuthority`** | host-controlled games with public state and actions | the host validates every action; guests keep a shadow copy and verify by hash |
 
 ```js
 import { createReplica } from 'hostless';
@@ -193,8 +199,10 @@ const sync = createDeviceSync({
   store: { read: () => save, write: (next) => persist(next) },
   merge: (local, remotes) => ({ xp: remotes.reduce((l, r) => ledger.merge(l, r.xp), local.xp) }),
 });
-await sync.link(DeviceSync.newKey());                    // first device; share `#sync=KEY` with the next
-save = { xp: ledger.record(save.xp, me, { xp: 120 }) };   // offline progress on two devices adds up
+// First device only. On another device pass the original key or #sync=KEY link instead.
+if (!sync.key && !(await sync.link(DeviceSync.newKey())).ok) throw Error('Could not link');
+await persist({ xp: ledger.record(save.xp, me, { xp: 120 }) }); // persist also updates save
+await sync.syncNow();
 ```
 
 Plus **`PublicStats`** — every browser publishes its numbers, anyone sums them up — and
@@ -245,13 +253,13 @@ Trystero is great at what it does — hostless uses it for the WebRTC part.
 
 ## Quality
 
-- **190 unit and integration tests** on fake networks, relays and brokers with a manual clock: fuzzed
+- **Unit and integration tests** on fake networks, relays and brokers with a manual clock: fuzzed
   link schedules under 40 % loss, duplication and reordering; property-tested CRDT laws; every session
   through crashes, reloads, forgeries and version mismatches.
-- **8 browser scenarios** in two isolated Chromium profiles with real WebRTC: direct, Nostr-only,
+- **Browser scenarios** in two isolated Chromium profiles with real WebRTC: direct, Nostr-only,
   MQTT-only, WebRTC killed mid-match, reload mid-match, result from the mailbox, co-op canvas, device sync —
   run against local servers in CI and against **public infrastructure** with `npm run test:live`.
-- An independent review pass; every finding fixed with a regression test.
+- Regression tests from independent reviews cover reloads, concurrent edits and partial network failures.
 
 ## Limits
 

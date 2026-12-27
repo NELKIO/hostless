@@ -14,16 +14,27 @@ const sync = createDeviceSync<Save>({
   version: 1,                                               // bump when the format changes
 });
 sync.start();                          // periodic sync (90 s), on visibility, after local changes (2.5 s)
-await sync.link(DeviceSync.newKey());  // first device
-await sync.link(text);                 // next devices: a key or a #sync= link
+if (!sync.key) {
+  const result = await sync.link(firstDevice ? DeviceSync.newKey() : text); // text: key or #sync= link
+  if (!result.ok) showError(result.reason);
+}
 sync.status;                           // off | syncing | ok | offline | unreadable | outdated | error | paused
 ```
 
 Guards (from a game that shipped this): an authentic document that cannot be read blocks
 publishing (`unreadable`); a document written by a newer version is neither merged nor overwritten
-(`outdated`, ask the user to refresh); a device whose clock runs ahead is followed by at most ten
-minutes; relays that refuse future timestamps get the time of the newest event they hold; one sync
-runs at a time and every request during a run gets one more run after it.
+(`outdated`, ask the user to refresh). To replace a newer document even when the clock is behind,
+the timestamp advances at least one second beyond the newest observed version. A relay may refuse
+future timestamps. Concurrent requests share a single follow-up run. `stop()` removes automatic
+triggers; `start()` reinstalls them. `unlink()` returning `false` disables sync on this instance but
+means the key may remain on disk: retry removal before reloading.
+
+`write(next)` must update the local save or return `false` / throw on failure. Install changes
+synchronously or serialize them with local edits. For concurrent writers implement
+`store.updateAtomic(change)` to read the latest value, apply `change` and save inside one lock or
+transaction shared with local edits (see `demo/clicker.ts`). An arbitrary asynchronous `write`
+cannot by itself prevent lost updates. Without `subscribe`, call `sync.schedule()` or
+`await sync.syncNow()` after local changes.
 
 ## Writing `merge`
 
@@ -48,9 +59,10 @@ through the same `laws()` helper.
 const stats = createPublicStats({ app: 'my-game', report: () => ({ games, wins, byHero: { … } }) });
 stats.schedule();              // after changes; publishes after 20 s of quiet
 const t = await stats.totals(); // { players, sums, maps }
-top(t.maps.byHero, 3);
+if (!stats.reachable) showOffline(); // no relay completed the query, not a genuine zero
+else top(t.maps.byHero, 3);
 ```
 
-Each browser keeps a key and replaces its own report, so nothing is counted twice. With DeviceSync,
+Each browser keeps a key and replaces its own report. Totals use the newest valid report per key. With DeviceSync,
 report only this device's part: `ledger.of(save.xp, [deviceId('my-game')])`. Totals are indicative:
 anyone can publish reports.

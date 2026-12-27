@@ -108,6 +108,9 @@ export class MqttPath implements Path {
     client.events.on('connect', () => {
       if (c.client !== client) return;
       client.subscribe([this.roomTopic, this.myTopic]);
+    });
+    client.events.on('subscribed', () => {
+      if (c.client !== client) return;
       c.up = true;
       c.everUp = true;
       c.fails = 0;

@@ -49,8 +49,14 @@ bytes), so everything above the browser APIs runs in Node on a manual clock in t
 | congestion | on timeout: window → 2, ssthresh = half; slow start, then +1 per RTT | same |
 | holes | reported (SACK, up to 32) once older than 150 ms | same |
 
-Peers are `away` after 12 s of silence and gone after 60 s (or a goodbye). Sessions decide what
-"gone" means: a TurnMatch waits indefinitely for a seat, the room just stops linking it.
+Peers are `away` after 12 s of silence and leave the active room after 60 s (or a goodbye).
+After a timeout the room retains up to `maxPeers` inactive links. A newer hello for the same
+session resumes sequence numbers and pending deliveries; a restart creates a new sequence space.
+A goodbye discards the link. Sessions resynchronize their own state across restarts.
+
+`room.fits(data, channel)` checks the uncompressed JSON message size (1 MiB by default), not
+queue space or reachability. Unreliable messages must also fit one segment; `send` returns
+`false` instead of silently switching a large datagram to reliable delivery.
 
 ## Connection hopping (Nostr, against DPI)
 

@@ -15,12 +15,16 @@ function setup() {
 
 describe('direct path (Trystero)', () => {
   it('passes the derived password and public topic, never the code', async () => {
-    const { tr, join } = setup();
-    const a = await join();
+    const { w, tr } = setup();
+    const turn = [{ urls: 'turn:relay.test', username: 'test', credential: 'secret' }];
+    const a = await w.join({ paths: [directPath({ joinRoom: tr.joinRoom, stun: ['stun:server.test'], turn })] });
     const cfg = tr.configs[0];
     expect(cfg.appId).toBe('hostless/test-game');
     expect(String(cfg.password)).toMatch(/^[0-9a-f]{48}$/);
     expect(JSON.stringify(cfg)).not.toContain(a.code);
+    // Trystero appends turnConfig to rtcConfig.iceServers.
+    const { iceServers } = cfg.rtcConfig as RTCConfiguration;
+    expect([...(iceServers ?? []), ...(cfg.turnConfig as RTCIceServer[])]).toEqual([{ urls: 'stun:server.test' }, ...turn]);
   });
 
   it('links over the data channel and prefers it', async () => {

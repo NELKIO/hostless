@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { checkMqttBroker, checkNetwork, checkNostrRelay, classifyNat } from '../../src/diag/check.js';
 import { FakeNostrNetwork } from '../../src/testing/fake-nostr-relay.js';
 import { FakeMqttNetwork } from '../../src/testing/fake-mqtt-broker.js';
@@ -23,12 +23,44 @@ describe('network check', () => {
     expect((await checkNostrRelay('wss://missing.test', nostr.ws, 3000)).error).toMatch(/connection failed/);
   });
 
+  it('excludes a late subscription timer from Nostr echo latency', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    let delay = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => Date.now() + delay);
+    try {
+      const nostr = new FakeNostrNetwork();
+      nostr.add('wss://ok.test', { latency: 1 });
+      const result = checkNostrRelay('wss://ok.test', nostr.ws);
+      vi.advanceTimersByTime(10);
+      delay = 1200; // the browser suspended timers between subscription and publish
+      vi.advanceTimersByTime(400);
+      expect(await result).toMatchObject({ ok: true, connectMs: 1, echoMs: 2 });
+    } finally {
+      now.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('checks MQTT brokers with an echo', async () => {
     const mq = new FakeMqttNetwork();
     mq.add('wss://b.test/mqtt', { latency: 1 });
     mq.add('wss://no.test/mqtt', { latency: 1, refuseCode: 5 });
     expect(await checkMqttBroker('wss://b.test/mqtt', mq.ws, 3000)).toMatchObject({ ok: true });
     expect((await checkMqttBroker('wss://no.test/mqtt', mq.ws, 3000)).ok).toBe(false);
+  });
+
+  it('does not count an MQTT echo without an acknowledged subscription', async () => {
+    vi.useFakeTimers();
+    try {
+      const mq = new FakeMqttNetwork();
+      const broker = mq.add('wss://b.test/mqtt', { ignoreSuback: true });
+      const result = checkMqttBroker(broker.url, mq.ws, 1000);
+      vi.advanceTimersByTime(1100);
+      expect(await result).toMatchObject({ ok: false, echoMs: null });
+      expect(broker.stats.publishes).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('summarises a whole check', async () => {
@@ -55,8 +87,18 @@ describe('network check', () => {
     expect(classifyNat([host])).toBe('unknown');
     expect(classifyNat([host, s1, s2same])).toBe('cone');
     expect(classifyNat([host, s1, s2diff])).toBe('symmetric');
+    expect(classifyNat([host, s1, s2diff.replace('192.168.1.2', '192.168.1.3')])).toBe('unknown');
+    expect(classifyNat([host, s1, s2same.replace('rport 50000', 'rport 50001')])).toBe('unknown');
     expect(classifyNat(['candidate:1 1 udp 2122260223 203.0.113.7 50000 typ host', s1])).toBe('open');
   });
+
+  it.each(['rport 50000', 'raddr 192.168.1.2', 'raddr 0.0.0.0 rport 50000', 'raddr :: rport 50000', 'raddr 192.168.1.2 rport 0'])(
+    'does not infer NAT behavior from incomplete or redacted socket details: %s',
+    (related) => {
+      const candidate = (port: number) => `candidate:2 1 udp 1686052607 203.0.113.7 ${port} typ srflx ${related}`;
+      expect(classifyNat([candidate(50000), candidate(61000)])).toBe('unknown');
+    },
+  );
 });
 
 describe('one-call sessions', () => {

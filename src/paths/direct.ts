@@ -85,7 +85,7 @@ export class DirectPath implements Path {
       return this;
     }
     if (this.closed) return this;
-    const iceServers = [...(this.o.stun ?? DEFAULT_STUN).map((urls) => ({ urls })), ...(this.o.turn ?? [])];
+    const iceServers = (this.o.stun ?? DEFAULT_STUN).map((urls) => ({ urls }));
     try {
       this.room = join(
         {

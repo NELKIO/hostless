@@ -5,6 +5,7 @@
  */
 import { defaultWsFactory, type WsFactory } from './socket.js';
 import type { NostrEvent } from './event.js';
+import { stableJson } from '../util/stable-json.js';
 
 export interface PoolOptions {
   relays: readonly string[];
@@ -141,7 +142,15 @@ export async function queryRelays(filter: Filter, { relays, ws = defaultWsFactor
   );
   const seen = new Map<string, NostrEvent>();
   const perRelay = replies.map((r) => ({ url: r.url, ok: r.ok, events: r.got.filter(isObjectWithId) as NostrEvent[] }));
-  for (const r of perRelay) for (const e of r.events) seen.set(JSON.stringify(e), e);
+  for (const r of perRelay) {
+    for (const e of r.events) {
+      try {
+        seen.set(stableJson(e), e);
+      } catch {
+        // A relay's malformed copy (e.g. overflowing JSON number) must not spoil the whole query.
+      }
+    }
+  }
   return { events: [...seen.values()], reachable: replies.filter((r) => r.ok).length, perRelay };
 }
 

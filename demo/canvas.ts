@@ -1,6 +1,6 @@
 import { createReplica, parseRoomCode, type Hosted, type Op, type Replica } from '../src/index.js';
 import { defineHostlessElements } from '../src/ui/index.js';
-import { $, connectOptions, expose } from './common.js';
+import { $, connectOptions, expose, useLobby } from './common.js';
 
 defineHostlessElements();
 
@@ -70,27 +70,30 @@ function stroke(e: PointerEvent) {
   const d = at(e);
   const key = d.y * SIZE + d.x;
   if (key === last) return;
-  last = key;
-  replica?.push(d);
+  if (push(d)) last = key;
 }
 
-async function start(code: string) {
-  $('#lobby-card').hidden = true;
-  $('#paint').hidden = false;
+function push(dot: Dot) {
+  const error = $('#error');
+  error.textContent = '';
+  const op = replica?.push(dot);
+  if (!op && !error.textContent) error.textContent = 'Stroke rejected. The canvas may be full.';
+  return op;
+}
+
+const start = useLobby('#paint', async ({ code }) => {
   replica = await createReplica<Dot>({ app: APP, code, validate: valid, ...connectOptions() });
   $('#link').hidden = false;
   ($('#link') as HTMLElement & { room: unknown }).room = replica.room;
+  replica.on('storage-error', () => {
+    $('#error').textContent = 'Stroke not saved. Check browser storage and try again.';
+  });
   replica.on('change', draw);
   replica.room.on('peer-join', draw);
   replica.room.on('peer-leave', draw);
-  expose('__paint', (x: number, y: number, c: number) => replica?.push({ x, y, c }));
+  expose('__paint', (x: number, y: number, c: number) => push({ x, y, c }));
   draw();
-}
-
-$('#lobby').addEventListener('hostless-room', (e) => {
-  const { code } = (e as CustomEvent<{ code: string }>).detail;
-  history.replaceState(null, '', `#room=${code}`);
-  void start(code);
 });
+
 const fromLink = parseRoomCode(location.href);
-if (fromLink && new URLSearchParams(location.search).get('autojoin') === '1') void start(fromLink);
+if (fromLink && new URLSearchParams(location.search).get('autojoin') === '1') void start({ code: fromLink, role: 'guest', link: location.href });

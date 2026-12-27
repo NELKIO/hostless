@@ -1,15 +1,17 @@
 /**
  * HostAuthority: the host's page owns the state; everyone else sends requests and follows. For
- * games with hidden information, many players (2-16), or rules too expensive to run everywhere.
+ * games with many players (2-16) or expensive rules. All seated guests receive the complete engine
+ * state and actions; keep private host data separate.
  *
  *   guest → host   join, req{id, action}
- *   host → all     act{seq, seat, kind, action, hash}   (kind: 'join' | 'leave' | 'act')
+ *   host → seats   act{seq, seat, kind, action, hash}   (kind: 'join' | 'leave' | 'act')
  *   host → guest   welcome{seat, seq, state}, ok{id, seq}, rej{id, reason}, snap{seq, state}
  *   host → all     host{seq, hash} heartbeat
  *
  * Guests apply every act to a shadow copy and compare its hash with the host's. A mismatch or a gap
  * asks for a snapshot. Seats are bound to identities, so a guest that reloads with the same seat
- * identity gets its seat back. The host persists the state after every act and resumes it.
+ * identity gets its seat back until released. With a durable seat, the host commits state and recent
+ * answers before publishing an act. Retry protection is per seat, not across release and rejoin.
  * Ported in spirit from influence-web `battleRoom.ts`.
  */
 import { Emitter } from '../util/emitter.js';
@@ -22,6 +24,11 @@ import type { Room, RoomMessage } from '../room/room.js';
 import type { Seat } from '../storage/seats.js';
 
 export const AUTHORITY_PROTOCOL = 1;
+
+// A retry may arrive after newer requests (e.g. a refused send). Retain a window on either side
+// of the oldest unanswered request, in memory and on disk.
+const REQUEST_WINDOW = 50;
+const MEMO_LIMIT = 2 * REQUEST_WINDOW;
 
 export interface AuthorityEngine<S, A = unknown> {
   /** the initial state (host only) */
@@ -54,6 +61,10 @@ export interface AuthorityEvents<S, A> {
   state: [state: S, info: { seq: number; seat: number; kind: 'join' | 'leave' | 'act' | 'snapshot'; action?: A }];
   /** guest: our seat */
   seat: [seat: number];
+  /** guest: our seat and shadow state were cleared by a leave or a full room */
+  released: [];
+  /** host: a proposed action, join or release could not be committed */
+  'storage-error': [];
   /** guest: a request of ours was refused */
   rejected: [info: { id: string; reason: string }];
   accepted: [info: { id: string; seq: number }];
@@ -106,7 +117,7 @@ export class HostAuthority<S, A = unknown> {
   private meta: Record<string, unknown>;
   private _state: S | null = null;
   private seq = 0;
-  /** host: seat of every peer that ever joined (stable across reloads) */
+  /** host: current seats (stable across reloads) */
   private seatOf = new Map<PeerId, number>();
   /** host: recent request ids per peer (duplicates are answered, not re-applied) */
   private answered = new Map<PeerId, Map<string, Msg<S, A>>>();
@@ -120,7 +131,9 @@ export class HostAuthority<S, A = unknown> {
   private wantAt = 0;
   private joinAt = 0;
   private fullAt = 0;
-  private outstanding = new Map<string, { action: A; at: number }>();
+  private released = false;
+  private requestsIssued = 0;
+  private outstanding = new Map<string, { action: A; at: number; index: number }>();
   private offs: Array<() => void> = [];
   private timer: unknown;
 
@@ -138,23 +151,29 @@ export class HostAuthority<S, A = unknown> {
     this.hostPeer = this.hostPin && this.hostPin.length === 64 ? this.hostPin : null;
     if (this.journalSeat && this.journalSeat.peerId !== this.room.peerId) throw new Error('hostless: the seat identity must be the room identity');
     const j = this.journalSeat?.journal;
-    if (j && j.v === 1 && j.code === this.room.code && j.role === opts.role) {
+    const followsHost = typeof j?.host === 'string' && (!this.hostPin || j.host.startsWith(this.hostPin));
+    if (j && j.v === 1 && j.code === this.room.code && j.role === opts.role && (this.isHost || followsHost)) {
       this.seq = j.seq;
       this._state = j.state;
-      for (const [p, s] of Object.entries(j.seats ?? {})) this.seatOf.set(p, s);
-      if (opts.role === 'guest' && typeof j.host === 'string' && !this.hostPeer && (!this.hostPin || j.host.startsWith(this.hostPin))) this.hostPeer = j.host;
-      for (const [p, list] of Object.entries(j.answered ?? {})) if (Array.isArray(list)) this.answered.set(p, new Map(list as Array<[string, Msg<S, A>]>));
+      if (this.isHost) {
+        this.seatOf = new Map(Object.entries(j.seats ?? {}));
+        for (const [p, list] of Object.entries(j.answered ?? {})) {
+          if (this.seatOf.has(p) && Array.isArray(list)) this.answered.set(p, new Map(list.slice(-MEMO_LIMIT) as Array<[string, Msg<S, A>]>));
+        }
+      } else {
+        this.hostPeer = j.host!;
+        this.mySeat = j.seats?.[this.room.peerId] ?? null;
+      }
     }
     if (this.isHost) {
       if (this._state === null) {
         this._state = this.engine.init();
         this.seatOf.set(this.room.peerId, 0);
         if (this.engine.join) this._state = this.engine.join(this._state, 0, this.meta);
-        this.persist();
+        if (!this.fitsSnapshot(this._state, this.seq)) throw new Error('hostless: initial host state too large');
+        if (!this.commitHost(this._state, this.seq, this.seatOf, this.answered)) throw new Error('hostless: could not commit initial host state');
       }
       this.mySeat = 0;
-    } else if (j?.role === 'guest') {
-      this.mySeat = j.seats?.[this.room.peerId] ?? null;
     }
     const ch = this.room.channel<Msg<S, A>>(this.channelName);
     this.offs.push(
@@ -200,29 +219,39 @@ export class HostAuthority<S, A = unknown> {
 
   /**
    * Act. The host applies at once; a guest sends a request and the state changes when the host's
-   * act comes back. Returns the request id (guest) or the new seq (host), or null if refused locally.
+   * act comes back. Returns the request id (guest) or the new seq (host), or null if refused locally
+   * (including host storage failure or a guest window of 50 requests awaiting its oldest answer).
    */
   act(action: A): string | number | null {
+    // Retries must carry the same action, even if the caller reuses its input object.
+    try {
+      action = cloneJson(action);
+    } catch {
+      return null;
+    }
     if (this.isHost) {
-      const r = this.applyHost(this.room.peerId, 0, 'act', action);
+      const r = this.applyHost(this.room.peerId, 0, action);
       return typeof r === 'number' ? r : null;
     }
     if (this.mySeat === null || !this.hostPeer) return null;
+    const oldest = this.outstanding.values().next().value;
+    if (oldest && this.requestsIssued - oldest.index >= REQUEST_WINDOW) return null;
     const id = randomHex(8);
-    this.outstanding.set(id, { action, at: this.clock.now() });
-    this.send(this.hostPeer, { v: AUTHORITY_PROTOCOL, t: 'req', id, action });
+    const request = { v: AUTHORITY_PROTOCOL, t: 'req', id, action } as const;
+    if (!this.room.fits(request, this.channelName)) return null;
+    this.outstanding.set(id, { action, at: this.clock.now(), index: this.requestsIssued++ });
+    this.send(this.hostPeer, request);
     return id;
   }
 
-  /** host: free a seat (kick / player gone for good) */
+  /** Host: free a seat, not a ban. A connected guest stops joining until reconnect. A guest that
+   * missed the leave (offline or send queue full) may keep its cached seat until it reconnects. */
   release(peer: PeerId): boolean {
     if (!this.isHost) return false;
     const seat = this.seatOf.get(peer);
     if (seat === undefined || seat === 0) return false;
-    this.seatOf.delete(peer);
-    if (this.engine.leave) this.commitAct(seat, 'leave', null, this.engine.leave(this._state as S, seat));
-    else this.persist();
-    return true;
+    const next = this.engine.leave ? this.engine.leave(cloneJson(this._state as S), seat) : this._state as S;
+    return typeof this.commitAct(peer, seat, 'leave', null, next) === 'number';
   }
 
   // ---------------------------------------------------------------- host side
@@ -235,20 +264,11 @@ export class HostAuthority<S, A = unknown> {
     this.room.broadcast(msg, { channel: this.channelName });
   }
 
-  private persist(): void {
-    if (!this.journalSeat) return;
+  private commitHost(state: S, seq: number, seats: Map<PeerId, number>, answers: Map<PeerId, Map<string, Msg<S, A>>>): boolean {
+    if (!this.journalSeat) return true;
     const answered: Record<PeerId, Array<[string, unknown]>> = {};
-    if (this.isHost) for (const [p, memo] of this.answered) answered[p] = [...memo].slice(-50);
-    this.journalSeat.save({
-      v: 1,
-      code: this.room.code,
-      role: this.isHost ? 'host' : 'guest',
-      seq: this.seq,
-      state: this._state,
-      seats: this.isHost ? this.seats : this.mySeat === null ? {} : { [this.room.peerId]: this.mySeat },
-      host: this.isHost ? null : this.hostPeer,
-      ...(this.isHost ? { answered } : {}),
-    });
+    for (const [peer, memo] of answers) answered[peer] = [...memo];
+    return this.journalSeat.commit({ v: 1, code: this.room.code, role: 'host', seq, state, seats: Object.fromEntries(seats), host: null, answered });
   }
 
   private heartbeat(peer?: PeerId): void {
@@ -258,36 +278,64 @@ export class HostAuthority<S, A = unknown> {
     else this.broadcast(msg);
   }
 
-  private commitAct(seat: number, kind: 'join' | 'leave' | 'act', action: unknown, next: S, meta?: Record<string, unknown>, request?: { peer: PeerId; id: string }): number {
-    this._state = next;
-    this.seq++;
-    // the answer to the request is stored in the same write as the state it produced: a host that
-    // reloads right after never applies a re-sent request twice
-    if (request) this.memo(request.peer).set(request.id, { v: AUTHORITY_PROTOCOL, t: 'ok', id: request.id, seq: this.seq });
-    this.persist();
-    this.broadcast({ v: AUTHORITY_PROTOCOL, t: 'act', seq: this.seq, seat, kind, action, ...(meta ? { meta } : {}), hash: this.hashOf(next) });
-    this.events.emit('state', next, { seq: this.seq, seat, kind, action: action as A });
-    return this.seq;
+  private fitsSnapshot(state: S, seq: number): boolean {
+    // A welcome contains all the fields of a snapshot plus the assigned seat.
+    return this.room.fits({ v: AUTHORITY_PROTOCOL, t: 'welcome', seat: this.maxSeats - 1, seq, state }, this.channelName);
   }
 
-  private memo(peer: PeerId): Map<string, Msg<S, A>> {
-    let memo = this.answered.get(peer);
-    if (!memo) this.answered.set(peer, (memo = new Map()));
-    while (memo.size > 200) memo.delete(memo.keys().next().value as string);
+  private commitAct(peer: PeerId, seat: number, kind: 'join' | 'leave' | 'act', action: unknown, next: S, meta?: Record<string, unknown>, id?: string): number | 'too large' | null {
+    const seq = this.seq + 1;
+    if (!this.fitsSnapshot(next, seq)) return 'too large';
+    const seats = new Map(this.seatOf);
+    const answers = new Map(this.answered);
+    if (kind === 'join') seats.set(peer, seat);
+    if (kind === 'leave') {
+      seats.delete(peer);
+      answers.delete(peer);
+    }
+    const ok = id === undefined ? null : ({ v: AUTHORITY_PROTOCOL, t: 'ok', id, seq } as const);
+    if (ok) answers.set(peer, this.withAnswer(peer, ok));
+    const hash = this.hashOf(next);
+    const act = { v: AUTHORITY_PROTOCOL, t: 'act', seq, seat, kind, action, meta, hash } as const;
+    if (!this.room.fits(act, this.channelName)) return 'too large';
+    if (!this.commitHost(next, seq, seats, answers)) {
+      this.events.emit('storage-error');
+      return null;
+    }
+    // Notify the previous occupants (including a departing guest). A new occupant starts with a
+    // welcome. Finish all sends before a synchronous state listener can act or release the seat.
+    const recipients = this.seatOf;
+    this.seatOf = seats;
+    this.answered = answers;
+    this._state = next;
+    this.seq = seq;
+    for (const p of recipients.keys()) {
+      if (p !== this.room.peerId) this.send(p, act);
+    }
+    if (kind === 'join') this.send(peer, { v: AUTHORITY_PROTOCOL, t: 'welcome', seat, seq, state: next });
+    if (ok) this.send(peer, ok);
+    this.events.emit('state', next, { seq, seat, kind, action: action as A });
+    return seq;
+  }
+
+  private withAnswer(peer: PeerId, answer: Extract<Msg<S, A>, { t: 'ok' | 'rej' }>): Map<string, Msg<S, A>> {
+    const memo = new Map(this.answered.get(peer));
+    memo.set(answer.id, answer);
+    if (memo.size > MEMO_LIMIT) memo.delete(memo.keys().next().value!);
     return memo;
   }
 
-  private applyHost(peer: PeerId, seat: number, kind: 'act', action: A, requestId?: string): number | string {
+  private applyHost(peer: PeerId, seat: number, action: A, requestId?: string): number | string | null {
     if (this.engine.validateAction && !this.engine.validateAction(action)) return 'invalid';
     let next: S | null | string;
     try {
-      next = this.engine.apply(this._state as S, seat, action);
+      next = this.engine.apply(cloneJson(this._state as S), seat, action);
     } catch (error) {
       next = `error: ${String(error)}`;
     }
     if (next === null) return 'rejected';
     if (typeof next === 'string') return next;
-    return this.commitAct(seat, kind, action, next, undefined, requestId ? { peer, id: requestId } : undefined);
+    return this.commitAct(peer, seat, 'act', action, next, undefined, requestId);
   }
 
   private onJoin(peer: PeerId, meta: Record<string, unknown>): void {
@@ -300,9 +348,9 @@ export class HostAuthority<S, A = unknown> {
       }
       seat = 0;
       while (taken.has(seat)) seat++;
-      this.seatOf.set(peer, seat);
-      const next = this.engine.join ? this.engine.join(this._state as S, seat, meta) : (this._state as S);
-      this.commitAct(seat, 'join', null, next, meta);
+      const next = this.engine.join ? this.engine.join(cloneJson(this._state as S), seat, meta) : (this._state as S);
+      this.commitAct(peer, seat, 'join', null, next, meta);
+      return;
     }
     this.send(peer, { v: AUTHORITY_PROTOCOL, t: 'welcome', seat, seq: this.seq, state: this._state as S });
   }
@@ -310,27 +358,48 @@ export class HostAuthority<S, A = unknown> {
   private onRequest(peer: PeerId, id: string, action: A): void {
     const seat = this.seatOf.get(peer);
     if (seat === undefined) return this.send(peer, { v: AUTHORITY_PROTOCOL, t: 'rej', id, reason: 'no seat' });
-    const memo = this.memo(peer);
-    const prev = memo.get(id);
+    const prev = this.answered.get(peer)?.get(id);
     if (prev) return this.send(peer, prev);
-    const r = this.applyHost(peer, seat, 'act', action, id);
-    const answer: Msg<S, A> = typeof r === 'number' ? { v: AUTHORITY_PROTOCOL, t: 'ok', id, seq: r } : { v: AUTHORITY_PROTOCOL, t: 'rej', id, reason: r };
-    memo.set(id, answer);
+    const r = this.applyHost(peer, seat, action, id);
+    if (typeof r === 'number') return; // already answered by commitAct
+    const answer = { v: AUTHORITY_PROTOCOL, t: 'rej', id, reason: r ?? 'storage' } as const;
+    if (this.seatOf.has(peer)) this.answered.set(peer, this.withAnswer(peer, answer));
     this.send(peer, answer);
   }
 
   // ---------------------------------------------------------------- guest side
+
+  private persistGuest(): void {
+    this.journalSeat?.save({
+      v: 1, code: this.room.code, role: 'guest', seq: this.seq, state: this._state,
+      seats: this.mySeat === null ? {} : { [this.room.peerId]: this.mySeat }, host: this.hostPeer,
+    });
+  }
+
+  private clearSeat(): void {
+    this.mySeat = null;
+    this._state = null;
+    this.seq = 0;
+    this.buffered.clear();
+    this.gapSince = 0;
+    this.outstanding.clear();
+    this.persistGuest();
+    this.events.emit('released');
+  }
 
   private onPeer(peer: PeerId): void {
     if (this.isHost) {
       this.heartbeat(peer);
       return;
     }
-    if (peer === this.hostPeer) this.requestJoin(true);
+    if (peer === this.hostPeer) {
+      this.released = false;
+      this.requestJoin(true);
+    }
   }
 
   private requestJoin(force = false): void {
-    if (!this.hostPeer) return;
+    if (!this.hostPeer || this.released) return;
     const now = this.clock.now();
     if (!force && now - this.joinAt < (now - this.fullAt < 30_000 ? 10_000 : 2000)) return;
     this.joinAt = now;
@@ -340,7 +409,7 @@ export class HostAuthority<S, A = unknown> {
   private setState(state: S, seq: number, info: { seat: number; kind: 'join' | 'leave' | 'act' | 'snapshot'; action?: A }): void {
     this._state = state;
     this.seq = seq;
-    this.persist();
+    this.persistGuest();
     this.events.emit('state', state, { seq, ...info });
   }
 
@@ -399,6 +468,7 @@ export class HostAuthority<S, A = unknown> {
           return;
         case 'want':
           if (this.seatOf.has(peer)) this.send(peer, { v: AUTHORITY_PROTOCOL, t: 'snap', seq: this.seq, state: this._state as S });
+          else if (this.seatOf.size >= this.maxSeats) this.send(peer, { v: AUTHORITY_PROTOCOL, t: 'full' });
           return;
         default:
           return;
@@ -408,7 +478,7 @@ export class HostAuthority<S, A = unknown> {
     if (m.t === 'host') {
       if (this.hostPeer === null && (!this.hostPin || peer.startsWith(this.hostPin))) {
         this.hostPeer = peer;
-        this.persist();
+        this.persistGuest();
       }
       if (peer !== this.hostPeer) return;
       this.hostSeen = this.clock.now();
@@ -426,6 +496,7 @@ export class HostAuthority<S, A = unknown> {
     switch (m.t) {
       case 'welcome':
         if (!Number.isSafeInteger(m.seat) || !Number.isSafeInteger(m.seq)) return;
+        this.fullAt = 0;
         this.mySeat = m.seat;
         this.buffered.clear();
         this.setState(m.state, m.seq, { seat: m.seat, kind: 'snapshot' });
@@ -433,17 +504,23 @@ export class HostAuthority<S, A = unknown> {
         this.drainBuffer();
         return;
       case 'full':
+        if (this.mySeat !== null) this.clearSeat();
         if (!this.fullAt) this.events.emit('full');
         this.fullAt = this.clock.now();
         return;
       case 'snap':
-        if (!Number.isSafeInteger(m.seq)) return;
+        if (this.mySeat === null || !Number.isSafeInteger(m.seq)) return;
         this.buffered.clear();
         this.setState(m.state, m.seq, { seat: -1, kind: 'snapshot' });
         return;
       case 'act':
         if (!Number.isSafeInteger(m.seq) || this._state === null) return;
         if (m.seq <= this.seq) return;
+        if (m.kind === 'leave' && m.seat === this.mySeat) {
+          this.released = true;
+          this.clearSeat();
+          return;
+        }
         this.buffered.set(m.seq, m);
         if (this.buffered.size > 500) {
           this.buffered.clear();
@@ -482,7 +559,7 @@ export class HostAuthority<S, A = unknown> {
     }
     if (this.hostPeer && this.mySeat === null) this.requestJoin();
     if (this.buffered.size && now - this.gapSince > 800) this.want();
-    // requests the host never answered (e.g. it restarted): send them again; ids make it idempotent
+    // Only retry within the host's per-seat answer window.
     for (const [id, o] of this.outstanding) {
       if (now - o.at < 5000 || !this.hostPeer) continue;
       o.at = now;

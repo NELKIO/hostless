@@ -34,4 +34,4 @@ paths: `nostrPath({ relays, ws: fake.ws })`.
 | `npm test` | unit + integration (Node): crypto vectors, codecs, link fuzzing under loss, rooms, every session, seats, sync scenarios, CRDT laws, fake relays and brokers |
 | `npm run test:browser` | builds, then two isolated Chromium profiles with real WebRTC and local relay/broker servers: direct, Nostr-only, MQTT-only, WebRTC killed mid-match, reload mid-match, mailbox result, co-op canvas, device sync |
 | `npm run test:live` | the same scenarios through public relays, brokers and signaling |
-| `FUZZ_RUNS=400 npm test` | longer fuzzing |
+| `FUZZ_RUNS=400 npm test -- --testTimeout=180000` | longer fuzzing |

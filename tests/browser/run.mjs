@@ -2,6 +2,9 @@
 // Nostr / MQTT endpoints. Run after `npm run build -- --demo` (npm run test:browser does both).
 //   node tests/browser/run.mjs [filter]
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { roomSecrets } from '../../dist/room/secrets.js';
+import { build } from 'esbuild';
 import { serve } from '../../scripts/serve.mjs';
 import { launch } from './chromium.mjs';
 import { startMqttBroker, startNostrRelay } from './servers.mjs';
@@ -98,6 +101,22 @@ async function tttPair(extra = '') {
 }
 
 const scenarios = {
+  async 'a bundled bare import of hostless/ui/register registers all four elements'() {
+    const { outputFiles } = await build({
+      stdin: { contents: "import 'hostless/ui/register';", resolveDir: process.cwd() },
+      bundle: true, minify: true, write: false,
+    });
+    const { ctx, page } = await profile();
+    try {
+      await page.addScriptTag({ content: outputFiles[0].text });
+      for (const tag of ['lobby', 'link', 'sync', 'netcheck']) {
+        assert.ok(await page.evaluate((name) => !!customElements.get(name), `hostless-${tag}`));
+      }
+    } finally {
+      await ctx.close();
+    }
+  },
+
   async 'current demo pages do not load stale assets from a previous design'() {
     const { ctx, page } = await profile();
     await page.setViewportSize({ width: 900, height: 700 });
@@ -121,6 +140,121 @@ const scenarios = {
       }
     } finally {
       await ctx.close();
+    }
+  },
+
+  async 'lobby and sync inputs keep focus while correcting an invalid value'() {
+    const { ctx, page } = await profile();
+    try {
+      for (const [demo, action] of [['tictactoe', '[data-mode="join"]'], ['clicker', '[data-action="enter-key"]']]) {
+        await page.goto(`${base}/${demo}.html?${q()}`);
+        await page.click(action);
+        const input = page.locator('form input');
+        await input.fill('!');
+        await input.press('Enter');
+        assert.equal(await input.getAttribute('aria-invalid'), 'true');
+        await page.keyboard.press('Backspace');
+        await page.keyboard.type('ABCDE');
+        assert.equal(await input.inputValue(), 'ABCDE');
+        assert.equal(await input.getAttribute('aria-invalid'), 'false');
+      }
+    } finally {
+      await ctx.close();
+    }
+  },
+
+  async 'joining a named invite keeps its host in the URL, including pasted links'() {
+    const { ctx, page } = await profile();
+    try {
+      const url = `${base}/tictactoe.html?${q('&paths=broadcast')}`;
+      for (const paste of [false, true]) {
+        const fragment = `#room=${newCode()}&host=1234abcd5678abcd`;
+        await page.goto(paste ? `${url}&paste=1` : url + fragment);
+        if (paste) {
+          await page.click('[data-mode="join"]');
+          await page.fill('form input', url + fragment);
+        }
+        await page.click('form button[type="submit"]');
+        await page.waitForSelector('#game');
+        assert.equal(new URL(page.url()).hash, fragment);
+      }
+    } finally {
+      await ctx.close();
+    }
+  },
+
+  async 'a busy seat leaves the lobby usable and retry opens it after the first tab closes'() {
+    for (const [demo, panel] of [['tictactoe', '#game'], ['canvas', '#paint']]) {
+      const { ctx, page } = await profile();
+      try {
+        const url = `${base}/${demo}.html?autojoin=1&paths=broadcast#room=${newCode()}`;
+        await page.goto(url);
+        await page.waitForSelector(panel);
+        const other = await ctx.newPage();
+        const errors = [];
+        other.on('pageerror', (e) => errors.push(e.message));
+        await other.goto(url);
+        await other.waitForSelector('#retry');
+        assert.match(await other.textContent('#error'), /another tab/);
+        assert.ok(await other.isHidden(panel));
+        assert.ok(await other.isVisible('#lobby'));
+        await page.close();
+        await other.click('#retry');
+        await other.waitForSelector(panel);
+        assert.equal(await other.textContent('#error'), '');
+        assert.deepEqual(errors, []);
+      } finally {
+        await ctx.close();
+      }
+    }
+  },
+
+  async 'tic-tac-toe opens with blocked storage and reports room setup failure'() {
+    const { ctx, page } = await profile();
+    try {
+      await page.addInitScript(() => {
+        Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('blocked', 'SecurityError'); } });
+      });
+      await page.goto(`${base}/tictactoe.html?paths=broadcast`);
+      await page.click('[data-action="create"]');
+      await page.waitForSelector('#game');
+      assert.equal((await tttState(page)).phase, 'lobby');
+      await page.goto(`${base}/tictactoe.html?paths=`);
+      await page.click('[data-action="create"]');
+      await page.waitForSelector('#retry');
+      assert.match(await page.textContent('#error'), /Could not open/);
+      assert.ok(await page.isHidden('#game'));
+    } finally {
+      await ctx.close();
+    }
+  },
+
+  async 'failed storage writes reject moves and strokes visibly, and a retry works'() {
+    const { A, B } = await tttPair('&paths=nostr');
+    try {
+      const state = await tttState(A.page);
+      const page = state.mySeat === state.state.next ? A.page : B.page;
+      for (const [target, count] of [
+        ['#board button[data-cell="0"]', () => page.evaluate(() => window.__ttt.history)],
+        ['#canvas', () => page.evaluate(() => window.__canvas.size)],
+      ]) {
+        if (target === '#canvas') await page.goto(`${base}/canvas.html?autojoin=1&paths=broadcast#room=${newCode()}`);
+        await page.waitForSelector(target);
+        await page.evaluate(() => {
+          window.restoreWrites = Storage.prototype.setItem;
+          Storage.prototype.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); };
+        });
+        await page.click(target);
+        assert.match(await page.textContent('#error'), /not saved.*storage/);
+        assert.equal(await count(), 0);
+        await page.evaluate(() => { Storage.prototype.setItem = window.restoreWrites; });
+        await page.click(target);
+        assert.equal(await count(), 1);
+        assert.equal(await page.textContent('#error'), '');
+      }
+    } finally {
+      await A.ctx.close();
+      await B.ctx.close();
     }
   },
 
@@ -205,8 +339,16 @@ const scenarios = {
     await leaver.page.close();
     await winner.page.click('#board button[data-cell="6"]');
     await until('the winner finished', async () => (await tttState(winner.page)).phase === 'finished');
-    if (!LIVE) await until('the final stored', async () => relay.relay.stored.some((e) => e.kind === 30078), 30_000);
-    else await sleep(15_000);
+    if (!LIVE) {
+      // Earlier scenarios also leave finals on this relay. Closing on an unrelated event can
+      // terminate the winner's WebSocket before the current match has even been published.
+      const { topic } = await roomSecrets('hostless-demo-ttt', code);
+      await until('the final for this match to be stored', () => relay.relay.stored.some((e) => {
+        if (e.kind !== 30078) return false;
+        const tag = createHash('sha256').update(`hostless/1/mailbox|${topic}|${e.pubkey}|${s.matchId}`).digest('hex');
+        return e.tags.some(([name, value]) => name === 'd' && value === tag);
+      }), 30_000);
+    } else await sleep(15_000);
     await winner.ctx.close();
     // the other player comes back: nobody is online, the result comes from the relays
     const page = await leaver.ctx.newPage();
@@ -234,6 +376,39 @@ const scenarios = {
     assert.deepEqual(await A.page.evaluate(() => window.__canvas.pixels), await B.page.evaluate(() => window.__canvas.pixels));
     await A.ctx.close();
     await B.ctx.close();
+  },
+
+  async 'clicker serializes concurrent clicks from two tabs and refreshes both'() {
+    const { ctx, page } = await profile();
+    try {
+      const other = await ctx.newPage();
+      const url = `${base}/clicker.html?${q()}`;
+      await Promise.all([page.goto(url), other.goto(url)]);
+      await Promise.all([page.click('#click'), other.click('#click')]);
+      await until('two clicks in both tabs', async () => (await page.textContent('#count')) === '2' && (await other.textContent('#count')) === '2');
+      await page.reload();
+      assert.equal(await page.textContent('#count'), '2');
+      await other.close();
+      await page.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }));
+      await page.reload();
+      assert.match(await page.textContent('#warning'), /one tab/);
+      await page.click('#click');
+      assert.equal(await page.textContent('#count'), '3');
+    } finally {
+      await ctx.close();
+    }
+  },
+
+  async 'clicker distinguishes empty statistics from unreachable relays'() {
+    const { ctx, page } = await profile();
+    try {
+      await page.goto(`${base}/clicker.html?storage=${encodeURIComponent(signal.url)}`);
+      await page.getByText('0 browsers clicked 0 times in total.').waitFor();
+      await page.goto(`${base}/clicker.html?storage=ws://127.0.0.1:1`);
+      await page.getByText('The relays could not be reached.').waitFor();
+    } finally {
+      await ctx.close();
+    }
   },
 
   async 'clicker progress syncs between two devices'() {

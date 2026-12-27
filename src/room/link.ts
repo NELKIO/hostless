@@ -98,11 +98,17 @@ const DEFAULTS: Required<Omit<LinkOptions, 'label'>> = {
   compressAbove: 1024,
 };
 
+// Room derives outbound sizes from its own paths, capped at a 16 KiB frame. Our peer
+// may not use our smallest path, so inbound payloads need an independent ceiling.
+const MAX_SEGMENT_BYTES = 16_384;
+
 interface Pending {
   flags: number;
   payload: Uint8Array;
-  /** first transmission time, 0: not sent yet (outside the window) */
-  first: number;
+  /** first transmission time, null: not sent yet (outside the window) */
+  first: number | null;
+  /** retransmit at most once per cumulative ACK in response to a reported hole */
+  lastSackAck?: number;
   last: number;
   tries: number;
   paths: string[];
@@ -127,17 +133,18 @@ export class Link {
   private rxPartBytes = 0;
   private rxDeflated = false;
   private rxDropping = false;
-  private holeSince = 0;
+  private holeSince: number | null = null;
   private ackDue = new Set<string>();
   private ackTimer: unknown = null;
+  private ackAt = Infinity;
   private rtts = new Map<string, number>();
   private lastRx = new Map<string, number>();
   private openedAt = new Map<string, number>();
   private lastPing = new Map<string, number>();
   private srtt: number | null = null;
   private rttvar = 0;
-  private directSuspectAt = 0;
-  private staleNoticeAt = 0;
+  private directSuspectAt: number | null = null;
+  private staleNoticeAt = -Infinity;
   /** replay protection for liveness: what counts as news from the peer */
   private peerAckMax = 0;
   private peerPingT0 = new Map<string, number>();
@@ -147,9 +154,9 @@ export class Link {
   /** congestion window (segments in flight), AIMD: halved... down to 2 on a timeout, grows with acks */
   private cwnd: number;
   private ssthresh: number;
-  private lastCut = 0;
+  private lastCut = -Infinity;
   stopped = false;
-  /** last time anything authenticated arrived from the peer */
+  /** last time fresh evidence arrived from the peer */
   lastHeard: number;
   readonly stats: LinkStats = { sentMessages: 0, sentSegments: 0, retransmits: 0, receivedMessages: 0, duplicates: 0 };
 
@@ -161,6 +168,7 @@ export class Link {
     opts: LinkOptions = {},
   ) {
     this.o = { ...DEFAULTS, ...Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)) } as typeof this.o;
+    this.o.segmentBytes = Math.min(this.o.segmentBytes, MAX_SEGMENT_BYTES);
     this.label = opts.label ?? peerSid;
     this.lastHeard = clock.now();
     this.cwnd = Math.min(8, this.o.windowRelay);
@@ -173,7 +181,7 @@ export class Link {
     for (const p of open) {
       if (!p.direct) continue;
       const rx = this.lastRx.get(p.name) ?? 0;
-      if (this.directSuspectAt && rx <= this.directSuspectAt) continue;
+      if (this.directSuspectAt !== null && rx <= this.directSuspectAt) continue;
       const since = Math.max(rx, this.openedAt.get(p.name) ?? 0);
       if (now - since < this.o.directStaleMs) return p;
     }
@@ -231,7 +239,7 @@ export class Link {
     // the new path carries what is still unacknowledged right away (seamless switch)
     const now = this.clock.now();
     for (const [seq, p] of this.unacked) {
-      if (!p.first) continue;
+      if (p.first === null) continue;
       this.transmit(path, seq, p);
       p.last = now;
     }
@@ -243,6 +251,7 @@ export class Link {
     this.rtts.delete(path);
     this.lastPing.delete(path);
     this.ackDue.delete(path);
+    if (!this.ackDue.size) this.cancelAck();
   }
 
   // ---------------------------------------------------------------- sending
@@ -257,7 +266,8 @@ export class Link {
       return false;
     }
     if (bytes.length > this.o.maxMessageBytes) return false;
-    if (!reliable && bytes.length <= this.o.segmentBytes + DATA_SEG_HEADER - SEG_HEADER - 4) {
+    if (!reliable) {
+      if (bytes.length > Math.min(MAX_SEGMENT_BYTES, this.o.segmentBytes + DATA_SEG_HEADER - SEG_HEADER - 4)) return false;
       const seg = encodeSegment({ t: SegType.Unreliable, fs: this.mySid, ts: this.peerSid, n: ++this.unrelOut, payload: bytes });
       let ok = false;
       for (const path of this.best()) ok = this.io.send(path, seg) || ok;
@@ -281,7 +291,7 @@ export class Link {
     for (let i = 0; i < count; i++) {
       const part = bytes.subarray(i * size, Math.min(bytes.length, (i + 1) * size));
       const f = (i === 0 ? FLAG_FIRST | flags : 0) | (i === count - 1 ? FLAG_LAST : 0);
-      this.unacked.set(++this.txSeq, { flags: f, payload: part, first: 0, last: 0, tries: 0, paths: [] });
+      this.unacked.set(++this.txSeq, { flags: f, payload: part, first: null, last: 0, tries: 0, paths: [] });
     }
     this.stats.sentMessages++;
     this.pump();
@@ -314,7 +324,7 @@ export class Link {
   private inFlight(): number {
     let n = 0;
     for (const p of this.unacked.values()) {
-      if (!p.first) break;
+      if (p.first === null) break;
       n++;
     }
     return n;
@@ -330,11 +340,12 @@ export class Link {
     if (!paths.length) return;
     for (const [seq, p] of this.unacked) {
       if (seq >= limit) break;
-      if (p.first) continue;
+      if (p.first !== null) continue;
       p.first = p.last = now;
       p.paths = paths;
       for (const path of paths) this.transmit(path, seq, p);
-      for (const path of paths) this.ackDue.delete(path);
+      // A piggybacked ACK cannot report missing segments.
+      if (!this.rxBuf.size) for (const path of paths) this.ackDue.delete(path);
     }
   }
 
@@ -354,9 +365,28 @@ export class Link {
     this.ctl(path, { t: SegType.Ping, fs: this.mySid, ts: this.peerSid, t0: now, path: pathCode(path) });
   }
 
+  private cancelAck(): void {
+    if (this.ackTimer !== null) this.clock.clearTimeout(this.ackTimer);
+    this.ackTimer = null;
+    this.ackAt = Infinity;
+  }
+
+  private scheduleAck(delay: number): void {
+    const at = this.clock.now() + delay;
+    if (at >= this.ackAt) return;
+    this.cancelAck();
+    this.ackAt = at;
+    this.ackTimer = this.clock.setTimeout(() => {
+      this.ackTimer = null;
+      this.ackAt = Infinity;
+      if (!this.stopped && this.ackDue.size) this.sendAck();
+    }, delay);
+  }
+
   private sendAck(): void {
     const missing: number[] = [];
-    if (this.rxBuf.size && this.holeSince && this.clock.now() - this.holeSince >= this.o.holeMs) {
+    const untilHole = this.holeSince === null ? 0 : this.holeSince + this.o.holeMs - this.clock.now();
+    if (this.rxBuf.size && untilHole <= 0) {
       const top = Math.max(...this.rxBuf.keys());
       for (let s = this.rxNext; s < top && missing.length < MAX_MISSING; s++) if (!this.rxBuf.has(s)) missing.push(s);
     }
@@ -369,7 +399,9 @@ export class Link {
       sent = true;
     }
     if (!sent) for (const path of this.best()) this.ctl(path, seg);
-    this.ackDue.clear();
+    // A burst may end before a direct path's gap is old enough for a SACK.
+    if (untilHole > 0) this.scheduleAck(untilHole);
+    else this.ackDue.clear();
   }
 
   bye(): void {
@@ -395,46 +427,39 @@ export class Link {
     // Only news counts as a sign of life: a frame replayed from a relay (anyone can copy one)
     // must not keep a vanished peer "connected", nor trigger replies.
     let fresh = false;
-    const budget = this.o.segmentBytes + 64;
+    const budget = Math.min(MAX_SEGMENT_BYTES, this.o.maxMessageBytes);
     switch (seg.t) {
       case SegType.Data:
         if (seg.payload.length > budget) return;
-        fresh = seg.seq >= this.rxNext && !this.rxBuf.has(seg.seq) && seg.seq <= this.rxNext + this.o.maxQueued;
-        if (seg.ack > this.peerAckMax) {
-          this.peerAckMax = seg.ack;
-          fresh = true;
-        }
+        fresh = this.onAck(seg.ack, now) || (seg.seq >= this.rxNext && !this.rxBuf.has(seg.seq) && seg.seq <= this.rxNext + this.o.maxQueued);
         break;
       case SegType.Ack:
-        if (seg.ack > this.peerAckMax) {
-          this.peerAckMax = seg.ack;
-          fresh = true;
-        }
-        if (seg.missing.length && seg.ack >= this.peerAckMax) fresh = true;
+        // A missing list is useful feedback, but not proof that the peer is still here.
+        fresh = this.onAck(seg.ack, now);
         break;
       case SegType.Ping:
-        if (seg.t0 > (this.peerPingT0.get(path) ?? 0)) {
+        if (seg.t0 > (this.peerPingT0.get(path) ?? -1)) {
           this.peerPingT0.set(path, seg.t0);
           fresh = true;
         }
         break;
       case SegType.Pong:
         // answers one of our own recent pings
-        if (seg.t0 > (this.pongT0.get(path) ?? 0) && seg.t0 <= now && now - seg.t0 < 60_000) {
+        if (seg.t0 > (this.pongT0.get(path) ?? -1) && seg.t0 <= now && now - seg.t0 < 60_000) {
           this.pongT0.set(path, seg.t0);
           fresh = true;
         }
         break;
       case SegType.Unreliable:
-        if (seg.payload.length > budget + DATA_SEG_HEADER) return;
+        if (seg.payload.length > budget) return;
         if (seg.n > this.unrelIn) {
           this.unrelIn = seg.n;
           fresh = true;
         }
         break;
       case SegType.Bye:
-        fresh = true;
-        break;
+        this.io.bye();
+        return;
     }
     if (fresh) {
       const quietFor = now - (this.lastRx.get(path) ?? now);
@@ -444,12 +469,10 @@ export class Link {
     }
     switch (seg.t) {
       case SegType.Data:
-        this.onAck(seg.ack, now);
         this.onData(path, seg.seq, seg.flags, seg.payload, now);
         break;
       case SegType.Ack:
-        this.onAck(seg.ack, now);
-        if (fresh && seg.missing.length) this.fastRetransmit(seg.missing, now);
+        if (seg.ack === this.peerAckMax && seg.missing.length) this.fastRetransmit(seg.missing, now);
         break;
       case SegType.Ping:
         if (fresh) this.ctl(path, { t: SegType.Pong, fs: this.mySid, ts: this.peerSid, t0: seg.t0, path: seg.path });
@@ -464,40 +487,29 @@ export class Link {
       case SegType.Unreliable:
         if (fresh) this.deliverBytes(seg.payload, false);
         break;
-      case SegType.Bye:
-        this.io.bye();
-        break;
     }
     this.pump();
   }
 
   private onData(path: string, seq: number, flags: number, payload: Uint8Array, now: number): void {
     this.ackDue.add(path);
-    if (!this.ackTimer) {
-      const direct = this.io.paths().find((p) => p.name === path)?.direct ?? false;
-      this.ackTimer = this.clock.setTimeout(
-        () => {
-          this.ackTimer = null;
-          if (!this.stopped && this.ackDue.size) this.sendAck();
-        },
-        direct ? this.o.ackDelayMs : this.o.relayAckDelayMs,
-      );
-    }
+    const direct = this.io.paths().find((p) => p.name === path)?.direct ?? false;
+    this.scheduleAck(direct ? this.o.ackDelayMs : this.o.relayAckDelayMs);
     if (seq < this.rxNext || this.rxBuf.has(seq)) {
       this.stats.duplicates++;
       return;
     }
     if (seq > this.rxNext + this.o.maxQueued) return; // far outside any window: corrupt or hostile
     this.rxBuf.set(seq, { flags, payload: payload.slice() });
-    if (seq !== this.rxNext && !this.holeSince) this.holeSince = now;
+    const previousNext = this.rxNext;
     while (this.rxBuf.has(this.rxNext) && !this.stopped) {
       const part = this.rxBuf.get(this.rxNext)!;
       this.rxBuf.delete(this.rxNext);
       this.rxNext++;
       this.assemble(part.flags, part.payload);
     }
-    if (!this.rxBuf.size) this.holeSince = 0;
-    else if (seq === this.rxNext - 1 || !this.holeSince) this.holeSince = now;
+    if (!this.rxBuf.size) this.holeSince = null;
+    else if (this.rxNext !== previousNext || this.holeSince === null) this.holeSince = now;
   }
 
   private assemble(flags: number, payload: Uint8Array): void {
@@ -548,7 +560,7 @@ export class Link {
     const rto = this.rto();
     let budget = this.window();
     for (const [seq, p] of this.unacked) {
-      if (!p.first || budget-- <= 0) break;
+      if (p.first === null || budget-- <= 0) break;
       if (now - p.last < rto) continue;
       p.tries++;
       p.last = now;
@@ -564,7 +576,8 @@ export class Link {
     for (const seq of missing) {
       if (budget-- <= 0) break;
       const p = this.unacked.get(seq);
-      if (!p || !p.first || now - p.last < gap) continue;
+      if (!p || p.first === null || p.lastSackAck === this.peerAckMax || now - p.last < gap) continue;
+      p.lastSackAck = this.peerAckMax;
       p.tries++;
       p.last = now;
       p.paths = open;
@@ -573,11 +586,13 @@ export class Link {
     }
   }
 
-  private onAck(ack: number, now: number): void {
+  private onAck(ack: number, now: number): boolean {
+    // Never let an impossible ACK retire in-flight segments or advance liveness.
+    if (ack <= this.peerAckMax || this.unacked.get(ack)?.first == null) return false;
+    this.peerAckMax = ack;
     let acked = 0;
     for (const [seq, p] of this.unacked) {
-      if (seq > ack) break;
-      if (!p.first) break; // never sent: an ack beyond what we sent is bogus
+      if (seq > ack || p.first === null) break;
       if (p.tries === 0) {
         const ms = now - p.first;
         if (this.srtt === null) {
@@ -591,7 +606,8 @@ export class Link {
       this.unacked.delete(seq);
       acked++;
     }
-    if (acked) this.grow(acked);
+    this.grow(acked);
+    return true;
   }
 
   private rto(): number {
@@ -612,7 +628,7 @@ export class Link {
       const rto = this.rto();
       const due: Array<[number, Pending]> = [];
       for (const [seq, p] of this.unacked) {
-        if (!p.first) break;
+        if (p.first === null) break;
         if (now - p.last >= rto * 2 ** Math.min(p.tries, 3)) due.push([seq, p]);
       }
       if (due.length) {
@@ -650,11 +666,14 @@ export class Link {
     this.rxBuf.clear();
     this.rxParts = [];
     this.rxPartBytes = 0;
-    this.holeSince = 0;
+    this.holeSince = null;
+    this.cancelAck();
     this.ackDue.clear();
     this.srtt = null;
     this.rttvar = 0;
-    this.directSuspectAt = 0;
+    this.directSuspectAt = null;
+    this.staleNoticeAt = -Infinity;
+    this.lastCut = -Infinity;
     this.peerAckMax = 0;
     this.peerPingT0.clear();
     this.pongT0.clear();
@@ -667,8 +686,7 @@ export class Link {
 
   stop(): void {
     this.stopped = true;
-    if (this.ackTimer) this.clock.clearTimeout(this.ackTimer);
-    this.ackTimer = null;
+    this.cancelAck();
     this.unacked.clear();
     this.rxBuf.clear();
   }

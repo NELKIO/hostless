@@ -11,7 +11,7 @@
  *   stored durably must not be acted upon (a reload would let the player choose again).
  */
 import { Identity } from '../identity.js';
-import { isRecord } from '../util/stable-json.js';
+import { isRecord, tryParse } from '../util/stable-json.js';
 import { defaultStorage, SafeStore, type StorageLike } from './kv.js';
 import { defaultLocks, tryLock, type LockManagerLike } from './locks.js';
 
@@ -139,33 +139,34 @@ export class Seat<J = unknown> {
     return this.rec;
   }
 
-  private write(next: SeatRecord<J>): SaveResult {
-    this.rec = next;
-    if (!this.persist) {
-      this.scope.volatile.set(this.key, next as SeatRecord);
-      return 'memory';
-    }
-    if (this.store.setJson(this.key, next)) {
-      this.failing = false;
-      return 'durable';
-    }
-    // storage refused this write (quota, revoked permission): keep it in memory, refuse commits
-    // while the identity is on disk, and try the disk again on the next write
-    this.failing = true;
-    this.scope.volatile.set(this.key, next as SeatRecord);
-    return 'memory';
-  }
-
-  /** Store the journal (best effort). */
-  save(journal: J | null, extra: { settled?: boolean; data?: Record<string, unknown> } = {}): SaveResult {
-    if (this.released) return 'memory';
-    return this.write({
+  private write(
+    journal: J | null,
+    extra: { settled?: boolean; data?: Record<string, unknown> },
+    mode: 'save' | 'commit',
+  ): SaveResult {
+    const next = {
       ...this.rec,
       journal,
       settled: extra.settled ?? this.rec.settled,
       data: extra.data ?? this.rec.data,
       updatedAt: this.now(),
-    });
+    };
+    if (!this.persist) {
+      this.rec = next;
+      this.scope.volatile.set(this.key, next);
+      return 'memory';
+    }
+    this.failing = !this.store.setJson(this.key, next);
+    // A best-effort save may live on this locked handle, never in the lockless cache.
+    // A rejected commit must not become the base for a later write (including setData).
+    if (!this.failing || mode === 'save') this.rec = next;
+    return this.failing ? 'memory' : 'durable';
+  }
+
+  /** Store the journal (best effort). */
+  save(journal: J | null, extra: { settled?: boolean; data?: Record<string, unknown> } = {}): SaveResult {
+    if (this.released) return 'memory';
+    return this.write(journal, extra, 'save');
   }
 
   /**
@@ -174,7 +175,7 @@ export class Seat<J = unknown> {
    */
   commit(journal: J | null, extra: { settled?: boolean; data?: Record<string, unknown> } = {}): boolean {
     if (this.released) return false;
-    const result = this.save(journal, extra);
+    const result = this.write(journal, extra, 'commit');
     return result === 'durable' || !this.durableIdentity;
   }
 
@@ -185,8 +186,8 @@ export class Seat<J = unknown> {
   /** Delete the seat (its identity and journal) for good. */
   remove(): Promise<void> {
     if (this.released) return Promise.resolve();
-    this.store.remove(this.key);
-    this.scope.volatile.delete(this.key);
+    if (this.durableIdentity) this.store.remove(this.key);
+    else this.scope.volatile.delete(this.key);
     return this.release();
   }
 
@@ -216,11 +217,18 @@ export async function openSeat<J = unknown>(opts: SeatOptions): Promise<Seat<J> 
     if (lock.status === 'held') lock.release();
     return null;
   }
-  const persist = lock.status === 'held' && store.available;
+  let persist = lock.status === 'held' && storage !== null;
   let rec: SeatRecord<J> | null = null;
   let durable = false;
   if (persist) {
-    const disk = store.getJson(key);
+    // A failed read is not proof of an empty seat. Never replace a journal we couldn't read.
+    let disk: unknown;
+    try {
+      const raw = storage!.getItem(key);
+      if (raw !== null) disk = tryParse(raw);
+    } catch {
+      persist = false;
+    }
     if (validRecord(disk, opts.app, opts.room, role)) {
       rec = disk as SeatRecord<J>;
       durable = true;
@@ -235,35 +243,40 @@ export async function openSeat<J = unknown>(opts: SeatOptions): Promise<Seat<J> 
     rec = { v: VERSION, app: opts.app, room: opts.room, role, secret: Identity.generate().exportSecret(), journal: null, settled: false, data: {}, createdAt: t, updatedAt: t };
   }
   if (persist && !durable) durable = store.setJson(key, rec);
-  if (!persist || !durable) scope.volatile.set(key, rec as SeatRecord);
+  if (durable) scope.volatile.delete(key);
+  else scope.volatile.set(key, rec);
   scope.open.add(key);
   return new Seat<J>(key, rec, store, persist && durable, durable, lock.status === 'held' ? lock.release : () => Promise.resolve(), now, scope);
+}
+
+function seatSnapshots(app: string, store: SafeStore, scope: Scope) {
+  const out = new Map<string, { key: string; rec: SeatRecord; raw: string | null }>();
+  const add = (key: string, x: unknown, raw: string | null) => {
+    if (!isRecord(x) || typeof x.room !== 'string' || typeof x.role !== 'string') return;
+    if (validRecord(x, app, x.room, x.role)) out.set(key, { key, rec: x, raw });
+  };
+  for (const [key, rec] of scope.volatile) if (key.startsWith(prefixOf(app))) add(key, rec, null);
+  for (const key of store.keys(prefixOf(app))) {
+    const raw = store.get(key);
+    if (raw !== null) add(key, tryParse(raw), raw);
+  }
+  return [...out.values()].sort((a, b) => b.rec.updatedAt - a.rec.updatedAt);
 }
 
 /** Every seat of `app` on this browser, newest first. */
 export function listSeats(app: string, storage: StorageLike | null | undefined = undefined): SeatSummary[] {
   const resolved = storage === undefined ? defaultStorage() : storage;
-  const store = new SafeStore(resolved);
-  const volatile = scopeOf(resolved).volatile;
-  const out = new Map<string, SeatSummary>();
-  const add = (k: string, x: unknown, persistent: boolean) => {
-    if (!isRecord(x) || typeof x.room !== 'string' || typeof x.role !== 'string') return;
-    if (!validRecord(x, app, x.room, x.role)) return;
-    out.set(k, {
-      room: x.room,
-      role: x.role,
-      peerId: Identity.fromSecret(x.secret).peerId,
-      settled: x.settled,
-      hasJournal: x.journal !== null,
-      createdAt: x.createdAt,
-      updatedAt: x.updatedAt,
-      data: x.data,
-      persistent,
-    });
-  };
-  for (const [k, rec] of volatile) if (k.startsWith(prefixOf(app))) add(k, rec, false);
-  for (const k of store.keys(prefixOf(app))) add(k, store.getJson(k), true);
-  return [...out.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  return seatSnapshots(app, new SafeStore(resolved), scopeOf(resolved)).map(({ rec, raw }) => ({
+    room: rec.room,
+    role: rec.role,
+    peerId: Identity.fromSecret(rec.secret).peerId,
+    settled: rec.settled,
+    hasJournal: rec.journal !== null,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+    data: rec.data,
+    persistent: raw !== null,
+  }));
 }
 
 export interface PrunePolicy {
@@ -286,14 +299,26 @@ export async function pruneSeats(
 ): Promise<string[]> {
   const removed: string[] = [];
   const t = now();
-  for (const s of listSeats(app, storage)) {
-    const age = t - s.updatedAt;
-    const stale = (s.settled && age > settledMs) || age > idleMs || (!s.hasJournal && t - s.createdAt > emptyMs);
-    if (!stale) continue;
-    const seat = await openSeat({ app, room: s.room, role: s.role, storage, locks, now });
-    if (!seat) continue;
-    await seat.remove();
-    removed.push(s.room);
+  const resolved = storage === undefined ? defaultStorage() : storage;
+  const store = new SafeStore(resolved);
+  const scope = scopeOf(resolved);
+  for (const { key, rec, raw } of seatSnapshots(app, store, scope)) {
+    const age = t - rec.updatedAt;
+    const stale = (rec.settled && age > settledMs) || age > idleMs || (rec.journal === null && t - rec.createdAt > emptyMs);
+    if (!stale || scope.open.has(key)) continue;
+    // A seat can change between listing and locking, even with the same timestamp.
+    // Volatile writes replace the record; durable writes replace its serialized value.
+    if (raw === null) {
+      if (scope.volatile.get(key) === rec && scope.volatile.delete(key)) removed.push(rec.room);
+      continue;
+    }
+    const lock = await tryLock(locks === undefined ? defaultLocks() : locks, key);
+    if (lock.status !== 'held') continue;
+    try {
+      if (!scope.open.has(key) && store.get(key) === raw && store.remove(key)) removed.push(rec.room);
+    } finally {
+      await lock.release();
+    }
   }
   return removed;
 }

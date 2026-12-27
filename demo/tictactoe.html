@@ -13,9 +13,11 @@
       <h1><a href="./">hostless</a> · tic-tac-toe</h1>
       <hostless-link id="link" hidden></hostless-link>
     </header>
+    <div id="error" role="alert"></div>
     <section class="card" id="lobby-card">
       <p class="muted">A turn-based match (TurnMatch): moves are signed, saved before they are sent, and survive reloads. Close this tab mid-game and reopen the link.</p>
       <hostless-lobby id="lobby"></hostless-lobby>
+      <button id="retry" hidden>Retry</button>
     </section>
     <section class="card" id="game" hidden>
       <strong id="players"></strong>

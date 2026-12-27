@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { ALPHABET, newSyncKey, parseRoomCode, parseSyncKey } from '../../src/code.js';
+import { ALPHABET, newSyncKey, parseHostHint, parseRoomCode, parseSyncKey } from '../../src/code.js';
 import type { NetworkReport } from '../../src/diag/check.js';
 import type { PeerInfo, Room, RoomEvents, RoomStatus } from '../../src/room/room.js';
 import type { DeviceSync, DeviceSyncEvents, SyncStatus } from '../../src/sync/device-sync.js';
@@ -260,6 +260,35 @@ describe('<hostless-lobby>', () => {
     expect(got[0]).toMatchObject({ code: 'MNPQRSTUVW', role: 'guest' });
   });
 
+  it('keeps the host of pre-filled and pasted invites only for the corresponding room', () => {
+    history.replaceState(null, '', '/play#room=MNPQR-STUVW&host=1234abcd');
+    const got = events();
+    const lobby = mount<HostlessLobby>('hostless-lobby');
+    const input = must<HTMLInputElement>(lobby, 'input');
+    submit(lobby, 'join');
+    expect(parseHostHint(got[0].link)).toBe('1234abcd');
+    setInput(input, 'ABCDEFGHJK');
+    submit(lobby, 'join');
+    expect(parseHostHint(got[1].link)).toBeNull();
+    setInput(input, 'https://other.example/#room=ABCDEFGHJK&host=deadbeef');
+    submit(lobby, 'join');
+    expect(got[2].link).toBe(`${location.origin}/play#room=ABCDEFGHJK&host=deadbeef`);
+    submit(lobby, 'join');
+    expect(got[3].link).toBe(got[2].link);
+    setInput(input, '#room=ABCDEFGHJK');
+    submit(lobby, 'join');
+    expect(parseHostHint(got[4].link)).toBeNull();
+  });
+
+  it('updates the displayed player name on peer-restart alone', () => {
+    const room = new FakeRoom();
+    const lobby = mount<HostlessLobby>('hostless-lobby');
+    lobby.room = room;
+    room.add(peer('peer', { meta: { name: 'Before' } }));
+    room.update('peer', { meta: { name: 'After' } }, 'peer-restart');
+    expect(must(lobby, '[data-peer] .name').textContent).toBe('After');
+  });
+
   it('renders players from a room and follows peer-join / peer-leave', () => {
     const room = new FakeRoom();
     const lobby = mount<HostlessLobby>('hostless-lobby');
@@ -383,6 +412,19 @@ describe('<hostless-link>', () => {
 });
 
 describe('<hostless-sync>', () => {
+  it('offers an explicit retry when unlink could not remove the saved key', async () => {
+    const sync = new FakeSync();
+    const panel = mount<HostlessSync>('hostless-sync');
+    panel.sync = sync;
+    await panel.linkNew();
+    sync.unlink.mockImplementationOnce(() => { sync.key = null; return false; });
+    panel.unlink();
+    expect(must(panel, '[role="alert"]').textContent).toMatch(/remove.*key/i);
+    must(panel, '[data-action="retry-unlink"]').click();
+    expect(sync.unlink).toHaveBeenCalledTimes(2);
+    expect(panel.shadowRoot!.querySelector('[role="alert"]')).toBeNull();
+  });
+
   it('link devices → linked view → copy, sync now, unlink with an in-panel confirm', async () => {
     mockClipboard();
     const sync = new FakeSync();
@@ -497,12 +539,17 @@ describe('<hostless-netcheck>', () => {
     expect(must(el, '[data-action="check"]').textContent).toBe('Check connection');
   });
 
-  it('shows a failed check instead of throwing', async () => {
+  it('shows a failed recheck instead of the previous report', async () => {
     const el = mount<HostlessNetcheck>('hostless-netcheck');
+    el.check = async () => report;
+    await el.run();
+    expect(must(el, '[data-verdict]').getAttribute('data-verdict')).toBe('ok');
     el.check = async () => {
       throw new Error('no network');
     };
     await expect(el.run()).resolves.toBeNull();
+    expect(el.report).toBeNull();
+    expect(q(el, '[data-verdict]')).toBeNull();
     expect(must(el, '.error').textContent).toBe('Check failed: no network');
   });
 });

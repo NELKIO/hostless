@@ -11,8 +11,8 @@
  * - an authentic document it cannot read (newer format, damaged) blocks publishing: overwriting it
  *   could erase someone's progress;
  * - a document from a newer app version is never merged nor overwritten ('outdated');
- * - a device whose clock is ahead is followed by at most ten minutes; relays refuse events from the
- *   future, so a second attempt uses the time of the newest event they hold;
+ * - a replacement must be newer than the latest document, even on a slow clock. If relays refuse
+ *   a fast clock's timestamp, retry one second after the latest document;
  * - one sync at a time; a request during a run gets exactly one more run after it.
  */
 import { aesOpen, aesSeal } from '../crypto/aes.js';
@@ -93,8 +93,10 @@ export function openDoc<D>(account: SyncAccount, event: unknown): ReadResult<D> 
 /** Where the app keeps the synced document (e.g. its saved game). */
 export interface SyncStore<D> {
   read(): D;
-  /** store the merged document; may be async */
+  /** Install synchronously or serialize with local edits. Persistence may be async; false means failure. */
   write(next: D): void | boolean | Promise<void | boolean>;
+  /** Apply change to the latest document and commit atomically instead of write; false means failure. */
+  updateAtomic?(change: (current: D) => D): void | boolean | Promise<void | boolean>;
   /** local changes (made by the app) → a sync is scheduled */
   subscribe?(listener: () => void): () => void;
 }
@@ -153,9 +155,12 @@ export class DeviceSync<D> {
   private ticker: unknown = null;
   private latestCreated = 0;
   private account: { key: string; acc: SyncAccount } | null = null;
+  private generation = 0;
+  private unlinkFailed = false;
   private written: string | null = null;
   private offs: Array<() => void> = [];
   private version: number;
+  private doc: DeviceSyncOptions<D>['document'];
 
   constructor(opts: DeviceSyncOptions<D>) {
     this.o = opts;
@@ -163,13 +168,19 @@ export class DeviceSync<D> {
     this.version = opts.version ?? 1;
     this.keys = new SafeStore(opts.keyStorage === undefined ? defaultStorage() : opts.keyStorage);
     this.keyName = `hostless:${opts.app}:sync`;
-    const unsub = opts.store.subscribe?.(() => {
+    this.doc = opts.document === undefined ? (globalThis as { document?: DeviceSyncOptions<D>['document'] }).document : opts.document;
+    this.listen();
+  }
+
+  private listen(): void {
+    if (this.offs.length) return;
+    const unsub = this.o.store.subscribe?.(() => {
       if (!this.key) return;
-      if (this.written !== null && stableJson(opts.store.read()) === this.written) return;
+      if (this.written !== null && stableJson(this.o.store.read()) === this.written) return;
       this.schedule();
     });
     if (unsub) this.offs.push(unsub);
-    const doc = opts.document === undefined ? (globalThis as { document?: DeviceSyncOptions<D>['document'] }).document : opts.document;
+    const doc = this.doc;
     if (doc?.addEventListener) {
       const onVisible = () => {
         if (!doc.hidden) this.schedule(300);
@@ -177,10 +188,7 @@ export class DeviceSync<D> {
       doc.addEventListener('visibilitychange', onVisible);
       this.offs.push(() => doc.removeEventListener?.('visibilitychange', onVisible));
     }
-    this.doc = doc ?? null;
   }
-
-  private doc: DeviceSyncOptions<D>['document'];
 
   get status(): SyncStatus {
     return this._status;
@@ -188,6 +196,7 @@ export class DeviceSync<D> {
 
   /** the linked key, or null */
   get key(): string | null {
+    if (this.unlinkFailed) return null;
     const k = this.keys.get(this.keyName);
     return k && parseSyncKey(k) ? k : null;
   }
@@ -212,13 +221,12 @@ export class DeviceSync<D> {
 
   /** Start periodic syncs (and sync now if linked). */
   start(): Promise<SyncStatus> {
+    this.listen();
     if (this.ticker) this.clock.clearInterval(this.ticker);
     this.ticker = this.clock.setInterval(() => {
       if (!this.doc?.hidden) void this.syncNow();
     }, this.o.intervalMs ?? 90_000);
-    if (this.key) return this.syncNow();
-    this.set({ state: 'off' });
-    return Promise.resolve(this._status);
+    return this.syncNow();
   }
 
   stop(): void {
@@ -234,15 +242,21 @@ export class DeviceSync<D> {
     const key = parseSyncKey(keyText);
     if (!key) return { ok: false, reason: 'bad-key' };
     if (!this.keys.set(this.keyName, key)) return { ok: false, reason: 'storage' };
+    this.generation++;
+    this.unlinkFailed = false;
     return { ok: true, status: await this.syncNow() };
   }
 
-  /** Stop syncing on this device; local progress stays. */
-  unlink(): void {
+  /** Stop syncing immediately. If false, retry to remove the stored key before reloading. */
+  unlink(): boolean {
     if (this.timer) this.clock.clearTimeout(this.timer);
-    this.keys.remove(this.keyName);
+    this.timer = null;
+    this.generation++;
     this.account = null;
-    this.set({ state: 'off', at: null, relays: 0, error: null });
+    const removed = this.keys.remove(this.keyName);
+    this.unlinkFailed = !removed;
+    this.set({ state: removed ? 'off' : 'error', at: null, relays: 0, error: removed ? null : 'hostless: could not remove sync key' });
+    return removed;
   }
 
   schedule(delay = this.o.debounceMs ?? 2500): void {
@@ -263,13 +277,16 @@ export class DeviceSync<D> {
       });
       return this.followUp;
     }
-    this.running = this.run().finally(() => {
+    // Install the flight before any synchronous status listener can request another sync.
+    const generation = this.generation;
+    this.running = Promise.resolve().then(() => this.run(generation)).finally(() => {
       this.running = null;
     });
     return this.running;
   }
 
-  private async run(): Promise<SyncStatus> {
+  private async run(generation: number): Promise<SyncStatus> {
+    if (generation !== this.generation || this.unlinkFailed) return this._status;
     const key = this.key;
     if (!key) {
       this.set({ state: 'off' });
@@ -277,18 +294,23 @@ export class DeviceSync<D> {
     }
     if (this.o.paused?.()) {
       this.schedule(3000);
-      return { ...this._status, state: 'paused' };
+      this.set({ state: 'paused', error: null });
+      return this._status;
     }
+    const current = () => {
+      if (generation !== this.generation) return false;
+      if (key === this.key) return true;
+      this.set({ state: 'off' }); // another tab changed the stored key
+      return false;
+    };
     this.set({ state: 'syncing', error: null });
     try {
+      if (!current()) return this._status;
       const acc = this.accountFor(key);
       const relays = this.o.relays ?? DEFAULT_STORAGE_RELAYS;
       const timeoutMs = this.o.timeoutMs ?? 7000;
       const res = await queryRelays({ kinds: [SYNC_KIND], authors: [acc.pubkey], '#d': [acc.d], limit: 3 }, { relays, ws: this.o.ws, timeoutMs, maxFrame: 2 * MAX_EVENT_CHARS });
-      if (this.key !== key) {
-        this.set({ state: 'off' });
-        return this._status;
-      }
+      if (!current()) return this._status;
       const reachable = res.perRelay.filter((r) => r.ok).map((r) => r.url);
       const opened: Array<{ url: string; created: number; doc: SyncedDoc<D> }> = [];
       let unreadable = false;
@@ -313,46 +335,59 @@ export class DeviceSync<D> {
         return this._status;
       }
       this.latestCreated = Math.max(this.latestCreated, ...opened.map((o) => o.created));
-      const local = this.o.store.read();
-      const merged = this.o.merge(local, opened.map((o) => o.doc.doc));
-      const text = stableJson(merged);
-      if (text !== stableJson(local)) {
-        this.written = text;
-        await this.o.store.write(merged);
-        this.events.emit('merged');
+      const store = this.o.store;
+      const remotes = opened.map((o) => o.doc.doc);
+      const merge = (local: D) => {
+        const doc = this.o.merge(local, remotes);
+        const text = stableJson(doc);
+        return { doc, text, changed: text !== stableJson(local) };
+      };
+      let merged = merge(store.read());
+      if (merged.changed) {
+        try {
+          let saved: boolean | void;
+          if (store.updateAtomic) {
+            saved = await store.updateAtomic((latest) => {
+              if (!current()) return latest;
+              merged = merge(latest);
+              this.written = merged.text;
+              return merged.doc;
+            });
+          } else {
+            this.written = merged.text;
+            saved = await store.write(merged.doc);
+          }
+          if (saved === false) throw new Error('hostless: could not save merged document');
+        } finally {
+          this.written = null;
+        }
+        if (!current()) return this._status;
+        if (merged.changed) this.events.emit('merged');
       }
-      if (this.key !== key) {
-        this.set({ state: 'off' });
-        return this._status;
-      }
-      const envelope: SyncedDoc<D> = { v: this.version, doc: merged };
-      const docText = stableJson(merged);
-      const holding = new Set(opened.filter((o) => stableJson(o.doc.doc) === docText && o.doc.v === this.version).map((o) => o.url));
-      let held = holding.size;
+      if (!current()) return this._status;
+      const envelope: SyncedDoc<D> = { v: this.version, doc: merged.doc };
+      const holding = new Set(opened.filter((o) => reachable.includes(o.url) && o.doc.v === this.version && stableJson(o.doc.doc) === merged.text).map((o) => o.url));
       const target = Math.min(this.o.holdTarget ?? 3, reachable.length);
-      if (held < target) {
+      if (holding.size < target) {
         const nowS = Math.floor(this.clock.now() / 1000);
-        // never behind what a relay holds (the relay keeps only the newest); a device clock far
-        // ahead is followed by at most ten minutes
-        const first = Math.max(nowS, Math.min(this.latestCreated + 1, nowS + 600));
-        // a clock far behind would publish below what the relays hold (they keep only the newest)
-        const tries = first <= this.latestCreated ? [this.latestCreated + 1] : [first];
-        if (this.latestCreated && tries[0] !== this.latestCreated + 1) tries.push(this.latestCreated + 1);
+        const next = this.latestCreated + 1;
+        const tries = this.latestCreated && nowS > next ? [nowS, next] : [Math.max(nowS, next)];
         for (const createdAt of tries) {
           const pub = await publishEvent(sealDoc(acc, envelope, createdAt), { relays: reachable, ws: this.o.ws, timeoutMs });
+          if (!current()) return this._status;
           // "duplicate: have a newer version" is an OK that did not store anything
-          const stored = pub.replies.filter((r) => r.ok && !/^duplicate/i.test(r.message ?? '')).length;
-          if (stored) {
+          const stored = pub.replies.filter((r) => r.ok && !/^duplicate/i.test(r.message ?? ''));
+          if (stored.length) {
             this.latestCreated = Math.max(this.latestCreated, createdAt);
-            held = Math.max(held, stored);
+            for (const r of stored) holding.add(r.url);
             break;
           }
         }
       }
-      if (held) this.set({ state: 'ok', at: this.clock.now(), relays: held });
+      if (holding.size) this.set({ state: 'ok', at: this.clock.now(), relays: holding.size });
       else this.set({ state: 'offline', relays: 0 });
     } catch (error) {
-      this.set({ state: 'error', error: String((error as Error)?.message ?? error) });
+      if (current()) this.set({ state: 'error', error: String((error as Error)?.message ?? error) });
     }
     return this._status;
   }

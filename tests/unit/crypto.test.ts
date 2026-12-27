@@ -114,6 +114,11 @@ describe('bytes and json', () => {
     expect(fromB64('abc')).toBeNull();
   });
 
+  it('normalizes sparse arrays the same way as the JSON transport', () => {
+    const value = { cells: [,,1, ,] };
+    expect(stableJson(value)).toBe(JSON.stringify(value));
+  });
+
   it('stableJson orders keys and is stable', () => {
     expect(stableJson({ b: 1, a: { d: undefined, c: [3, undefined] } })).toBe('{"a":{"c":[3,null]},"b":1}');
     expect(() => stableJson({ x: NaN })).toThrow();

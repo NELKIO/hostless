@@ -12,7 +12,7 @@ import { aesOpen, aesSeal } from './crypto/aes.js';
 import { sha256Hex } from './crypto/hash.js';
 import { fromB64, fromUtf8, toB64, utf8, randomBytes, type RandomBytes } from './util/bytes.js';
 import { isRecord } from './util/stable-json.js';
-import { signEvent, verifyEvent, type NostrEvent } from './nostr/event.js';
+import { isExpired, signEvent, verifyEvent, type NostrEvent } from './nostr/event.js';
 import { publishEvent, queryRelays } from './nostr/pool.js';
 import type { WsFactory } from './nostr/socket.js';
 import { DEFAULT_STORAGE_RELAYS } from './paths/defaults.js';
@@ -80,6 +80,7 @@ export class Mailbox {
   /** Read and verify an event: the author must be `author`, the key and recipient must match. */
   open(event: unknown, author: PeerId, key: string): unknown | undefined {
     if (!verifyEvent(event) || event.pubkey !== author || event.kind !== MAILBOX_KIND) return undefined;
+    if (isExpired(event, Math.floor((this.o.now ?? Date.now)() / 1000))) return undefined;
     if (!event.tags.some((t) => t[0] === 'd' && t[1] === this.tag(author, key))) return undefined;
     const blob = fromB64(event.content);
     if (!blob) return undefined;

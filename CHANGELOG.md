@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Resume same-session delivery after asymmetric timeouts. Fix ACK handling, path fallback,
+  relay selection, MQTT subscriptions and WebRTC diagnostics. No wire protocol changes.
+- Preserve committed seats on failed reads and writes. Fix long Replica journal replay,
+  TurnMatch lineup agreement, result settlement and mailbox recovery, and HostAuthority
+  commit ordering, request retries and release handling.
+- Add `Room.fits()`, optional atomic DeviceSync updates and `PublicStats.reachable`.
+  `DeviceSync.unlink()` now reports whether the key was removed. Oversized unreliable
+  sends return `false`; already settled results no longer emit `result` on reload.
+- Keep invite host hints and bundled UI registration, surface storage and connection failures,
+  and coordinate clicker progress between tabs with Web Locks.
+
 ## 0.1.0 — 2026-11-24
 
 First release: the multiplayer layers of influence-web, RU-Fast-Food-Locator-Game and hexceed-web,

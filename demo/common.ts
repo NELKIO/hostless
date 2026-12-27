@@ -1,6 +1,7 @@
 // Shared demo plumbing: options from the URL (so tests can point the demos at local relays) and the
 // "which seat do I hold for this code" logic.
-import { listSeats, setNetDebug, type ConnectOptions, type PathSpec } from '../src/index.js';
+import { HostlessError, listSeats, setNetDebug, type ConnectOptions, type PathSpec } from '../src/index.js';
+import type { HostlessRoomDetail } from '../src/ui/index.js';
 
 const q = new URLSearchParams(location.search);
 
@@ -32,6 +33,35 @@ export function $(sel: string): HTMLElement {
   const el = document.querySelector(sel);
   if (!el) throw new Error(`missing ${sel}`);
   return el as HTMLElement;
+}
+
+/** Keep the game hidden until the seat and room are ready. Retry with the same code and role. */
+export function useLobby(panel: string, open: (detail: HostlessRoomDetail) => Promise<void>) {
+  const lobby = $('#lobby-card');
+  const retry = $('#retry');
+  const error = $('#error');
+  async function start(detail: HostlessRoomDetail) {
+    if (lobby.inert || lobby.hidden) return;
+    lobby.inert = true;
+    retry.hidden = true;
+    error.textContent = '';
+    try {
+      history.replaceState(null, '', detail.link);
+      await open(detail);
+      lobby.hidden = true;
+      $(panel).hidden = false;
+    } catch (e) {
+      error.textContent = e instanceof HostlessError && e.code === 'seat-busy'
+        ? 'This seat is open in another tab. Close that tab and retry.'
+        : 'Could not open the room. Check your connection and retry.';
+      retry.hidden = false;
+      retry.onclick = () => void start(detail);
+    } finally {
+      lobby.inert = false;
+    }
+  }
+  $('#lobby').addEventListener('hostless-room', (e) => void start((e as CustomEvent<HostlessRoomDetail>).detail));
+  return start;
 }
 
 /** expose state to end-to-end tests */

@@ -3,7 +3,7 @@ import fc from 'fast-check';
 import { collect, world } from '../helpers.js';
 import { FakeMqttNetwork, topicMatches } from '../../src/testing/fake-mqtt-broker.js';
 import { mqttPath } from '../../src/paths/mqtt.js';
-import { encodeLength, packet, PacketReader } from '../../src/paths/mqtt-client.js';
+import { encodeLength, packet, PacketReader, PacketType } from '../../src/paths/mqtt-client.js';
 import { nostrPath } from '../../src/paths/nostr.js';
 import { FakeNostrNetwork } from '../../src/testing/fake-nostr-relay.js';
 
@@ -111,18 +111,99 @@ describe('mqtt path', () => {
     expect(fake.get(BROKERS[0]).stats.connects).toBeGreaterThan(1);
   });
 
-  it('links peers that share different relay families', async () => {
+  it.each([
+    { problem: 'room refusal', codes: [0x80, 0] },
+    { problem: 'personal refusal', codes: [0, 0x80] },
+    { problem: 'missing result', codes: [0] },
+    { problem: 'unexpected QoS', codes: [0, 1] },
+  ])('stays down and backs off on SUBACK $problem until both subscriptions succeed', async ({ codes }) => {
+    const { w, fake } = setup();
+    const broker = fake.get(BROKERS[0]);
+    broker.behaviour.subackCodes = codes;
+    const paths = [mqttPath({ brokers: [broker.url], ws: fake.ws })];
+    const a = await w.join({ paths });
+    const ups: string[] = [];
+    a.on('path', (p) => p.up && ups.push(p.name));
+    // Two attempts: retry after 2s ±15%, then 4s ±15% rather than another 2s.
+    await w.run(4900);
+    expect(ups).toEqual([]);
+    expect(a.pathInfo()[0].up).toBe(false);
+    expect(broker.stats.connects).toBe(2);
+    broker.behaviour.subackCodes = undefined;
+    const b = await w.join({ paths });
+    await w.run(5000);
+    expect(ups).toEqual(['mqtt']);
+    const got = collect<string>(a);
+    expect(b.send(a.peerId, 'addressed')).toBe(true);
+    await w.run(1000);
+    expect(got).toEqual(['addressed']);
+  });
+
+  it('rejects a SUBACK for a different packet identifier', async () => {
+    const { w, fake } = setup();
+    const broker = fake.get(BROKERS[0]);
+    broker.behaviour.ignoreSuback = true;
+    const a = await w.join({ paths: [mqttPath({ brokers: [broker.url], ws: fake.ws })] });
+    await w.run(100);
+    expect(a.pathInfo()[0].up).toBe(false);
+    const [conn] = broker.connections;
+    conn.push(packet(PacketType.Suback, 0, new Uint8Array([0, 2, 0, 0]))); // pending id is 1
+    await w.run(100);
+    expect(a.pathInfo()[0]).toMatchObject({ up: false, status: { brokers: [{ error: 'invalid SUBACK' }] } });
+  });
+
+  it('times out a missing SUBACK despite PINGRESP traffic and retries', async () => {
+    const { w, fake } = setup();
+    const broker = fake.get(BROKERS[0]);
+    broker.behaviour.ignoreSuback = true;
+    const a = await w.join({ paths: [mqttPath({ brokers: [broker.url], ws: fake.ws, keepaliveS: 1, connectTimeoutMs: 2000 })] });
+    await w.run(2200);
+    expect(broker.stats.pings).toBeGreaterThan(0);
+    expect(a.pathInfo()[0]).toMatchObject({ up: false, status: { brokers: [{ error: 'subscription timeout' }] } });
+    expect(broker.connections.size).toBe(0);
+    broker.behaviour.ignoreSuback = false;
+    await w.run(3000);
+    expect(a.pathInfo()[0].up).toBe(true);
+    expect(broker.stats.connects).toBe(2);
+  });
+
+  it('disables pings and the keepalive timeout when keepalive is zero', async () => {
+    const { w, fake } = setup();
+    const broker = fake.get(BROKERS[0]);
+    const a = await w.join({ paths: [mqttPath({ brokers: [broker.url], ws: fake.ws, keepaliveS: 0 })] });
+    await w.run(10_000);
+    expect(a.pathInfo()[0].up).toBe(true);
+    expect(broker.stats.connects).toBe(1);
+    expect(broker.stats.pings).toBe(0);
+  });
+
+  it('links peers that share different relay families and delivers large messages in order', async () => {
     const w = world({ media: {} });
     const mq = new FakeMqttNetwork(w.clock);
     const ns = new FakeNostrNetwork(w.clock);
     mq.add(BROKERS[0]);
     ns.add('wss://n1.test');
-    const a = await w.join({ paths: [mqttPath({ brokers: [BROKERS[0]], ws: mq.ws }), nostrPath({ relays: ['wss://n1.test'], ws: ns.ws })] });
-    const b = await w.join({ paths: [mqttPath({ brokers: [BROKERS[0]], ws: mq.ws })] });
+    const link = { compressAbove: Infinity };
+    const a = await w.join({ link, paths: [mqttPath({ brokers: [BROKERS[0]], ws: mq.ws }), nostrPath({ relays: ['wss://n1.test'], ws: ns.ws })] });
+    const b = await w.join({ link, paths: [mqttPath({ brokers: [BROKERS[0]], ws: mq.ws })] });
     const c = await w.join({ paths: [nostrPath({ relays: ['wss://n1.test'], ws: ns.ws })] });
     await w.run(5000);
     expect(a.getPeers().map((p) => p.id).sort()).toEqual([b.peerId, c.peerId].sort());
     expect(b.getPeers().map((p) => p.id)).toEqual([a.peerId]);
     expect(a.getPeer(b.peerId)?.paths).toEqual(['mqtt', 'nostr']);
+    const atA = collect<string>(a);
+    const atB = collect<string>(b);
+    // Fits a single MQTT segment, but not a Nostr one.
+    const fromA = 'a'.repeat(4096);
+    const fromB = 'b'.repeat(4096);
+    expect(a.send(b.peerId, fromA)).toBe(true);
+    expect(a.send(b.peerId, 'after A')).toBe(true);
+    expect(b.send(a.peerId, fromB)).toBe(true);
+    expect(b.send(a.peerId, 'after B')).toBe(true);
+    await w.run(3000);
+    expect(atA).toEqual([fromB, 'after B']);
+    expect(atB).toEqual([fromA, 'after A']);
+    expect(a.delivered(b.peerId)).toBe(true);
+    expect(b.delivered(a.peerId)).toBe(true);
   });
 });

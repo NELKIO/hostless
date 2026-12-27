@@ -68,7 +68,11 @@ describe('turn match lobby races', () => {
     intruder.ready({ name: 'Mallory' });
     guest.ready({ name: 'Guest' });
     await w.run(2000);
-    expect(intruder.phase).toBe('playing'); // the intruder thinks it started…
+    // A real, signed proposal was sent, but no host may play before the guest accepts it.
+    expect(intruder.matchId).not.toBeNull();
+    expect(intruder.seats).toEqual([rIntruder.peerId, rGuest.peerId]);
+    expect(intruder.phase).toBe('lobby');
+    expect(intruder.myTurn).toBe(false);
     expect(guest.phase).toBe('lobby'); // …the guest did not follow
     const host: T = new TurnMatch({ room: rHost, engine: ticTacToe(), role: 'host', clock: w.clock });
     host.ready({ name: 'Host' });

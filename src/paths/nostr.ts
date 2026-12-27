@@ -42,11 +42,17 @@ export interface NostrPathOptions {
   maxFrame?: number;
   /** an EVENT not confirmed (OK) within this long means the socket froze */
   okTimeoutMs?: number;
-  /** no relay up this long after the start → error event */
+  /** socket opening deadline; no relay up this long after the start → error event */
   connectTimeoutMs?: number;
   /** relays used at once (default 8); the rest of the list stands by and replaces relays that fail */
   maxRelays?: number;
   ws?: WsFactory;
+}
+
+interface Route {
+  topic: string;
+  mask: number;
+  turn: number;
 }
 
 interface Conn {
@@ -89,21 +95,20 @@ export class NostrPath implements Path {
   readonly events = new Emitter<PathEvents>();
   private conns: Conn[] = [];
   private secret = generateSecret();
-  private roomTopic: string;
+  private room: Route;
   private myTopic: string;
-  private peerTopics = new Map<PeerId, string>();
-  private peerMasks = new Map<PeerId, number>();
+  private peers = new Map<PeerId, Route>();
   private seen = new BoundedSet<string>(4096);
   private pending: Array<{ to: PeerId | null; frame: Uint8Array }> = [];
   private sub = `hl${Math.random().toString(36).slice(2, 10)}`;
   private closed = false;
   private wasUp = false;
-  private turn = 0;
   private watch: unknown;
   private failTimer: unknown;
   private ws: WsFactory;
   private clock: Clock;
   private okTimeoutMs: number;
+  private connectTimeoutMs: number;
   private fanout: number;
 
   constructor(
@@ -115,9 +120,10 @@ export class NostrPath implements Path {
     this.ws = o.ws ?? defaultWsFactory;
     this.clock = ctx.clock;
     this.okTimeoutMs = o.okTimeoutMs ?? 1500;
-    this.fanout = Math.max(1, o.fanout ?? 2);
-    this.roomTopic = subTopic(ctx.secrets.topic, 'nostr-room');
-    this.myTopic = this.topicOf(ctx.self);
+    this.connectTimeoutMs = o.connectTimeoutMs ?? 12_000;
+    this.fanout = Math.max(1, Math.floor(o.fanout ?? 2));
+    this.room = { topic: subTopic(ctx.secrets.topic, 'nostr-room'), mask: 0, turn: 0 };
+    this.myTopic = this.routeOf(ctx.self).topic;
     const relays = [...new Set(o.relays ?? DEFAULT_NOSTR_RELAYS)];
     this.conns = relays.map((url, index) => ({
       url,
@@ -149,18 +155,21 @@ export class NostrPath implements Path {
     const active = Math.max(1, o.maxRelays ?? 8);
     for (const conn of this.conns.slice(0, active)) this.startConn(conn);
     // standby relays join when fewer than two are up after a while
-    this.clock.setTimeout(() => this.promote(2), 6000);
+    this.clock.setTimeout(() => this.promote(Math.min(2, active)), 6000);
     this.failTimer = this.clock.setTimeout(() => {
       this.failTimer = null;
       if (!this.closed && !this.conns.some((c) => c.everUp)) this.events.emit('error', 'unreachable', 'no Nostr relay is reachable');
-    }, o.connectTimeoutMs ?? 12_000);
+    }, this.connectTimeoutMs);
     this.watch = this.clock.setInterval(() => this.watchdog(), Math.max(100, Math.min(500, this.okTimeoutMs / 4)));
   }
 
-  private topicOf(peer: PeerId): string {
-    let t = this.peerTopics.get(peer);
-    if (!t) this.peerTopics.set(peer, (t = subTopic(this.ctx.secrets.topic, `nostr-peer:${peer}`)));
-    return t;
+  private routeOf(peer: PeerId): Route {
+    let route = this.peers.get(peer);
+    if (!route) {
+      route = { topic: subTopic(this.ctx.secrets.topic, `nostr-peer:${peer}`), mask: 0, turn: 0 };
+      this.peers.set(peer, route);
+    }
+    return route;
   }
 
   get up(): boolean {
@@ -181,7 +190,7 @@ export class NostrPath implements Path {
   }
 
   setPeerHint(peer: PeerId, hint: unknown): void {
-    if (Number.isSafeInteger(hint) && (hint as number) >= 0) this.peerMasks.set(peer, hint as number);
+    if (Number.isSafeInteger(hint) && (hint as number) >= 0) this.routeOf(peer).mask = hint as number;
   }
 
   status(): Record<string, unknown> {
@@ -213,8 +222,9 @@ export class NostrPath implements Path {
   }
 
   private connect(conn: Conn, hop = false): void {
-    if (this.closed || conn.dead) return;
-    if (hop && (conn.next || this.clock.now() < conn.hopAfter)) return;
+    if (this.closed || conn.dead || conn.next) return;
+    if (!hop && conn.ws) return;
+    if (hop && this.clock.now() < conn.hopAfter) return;
     let ws: WsLike;
     try {
       ws = this.ws(conn.url);
@@ -222,29 +232,33 @@ export class NostrPath implements Path {
       if (!hop) this.retry(conn);
       return;
     }
-    if (hop) {
-      conn.next = ws;
-      // a replacement that never opens must not hold the relay hostage: give up on it after a while
-      this.clock.setTimeout(() => {
-        if (conn.next !== ws || ws.readyState === WS_OPEN) return;
-        try {
-          ws.close();
-        } catch {
-          /* ignore */
-        }
-        ws.onclose?.({});
-      }, this.okTimeoutMs * 3);
-    } else conn.ws = ws;
+    if (hop) conn.next = ws;
+    else conn.ws = ws;
     const current = () => conn.ws === ws || conn.next === ws;
+    const abort = () => {
+      if (!current()) return;
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+      // Don't wait for a close event that may never arrive. A later one is ignored by identity.
+      ws.onclose?.({});
+    };
+    const deadline = this.clock.setTimeout(abort, hop ? this.okTimeoutMs * 3 : this.connectTimeoutMs);
     ws.onopen = () => {
+      this.clock.clearTimeout(deadline);
       if (!current() || this.closed) return;
       // limit 0: only live events, never stored ones
-      const req = JSON.stringify(['REQ', this.sub, { kinds: [EPHEMERAL_KIND], '#t': [this.roomTopic, this.myTopic], limit: 0 }]);
+      const req = JSON.stringify(['REQ', this.sub, { kinds: [EPHEMERAL_KIND], '#t': [this.room.topic, this.myTopic], limit: 0 }]);
       try {
         ws.send(req);
       } catch {
+        abort();
         return;
       }
+      if (conn.timer !== null) this.clock.clearTimeout(conn.timer);
+      conn.timer = null;
       const hopping = conn.next === ws;
       const old = hopping ? conn.ws : null;
       if (hopping) {
@@ -339,11 +353,13 @@ export class NostrPath implements Path {
       this.maybeHop(conn);
     };
     ws.onclose = () => {
+      this.clock.clearTimeout(deadline);
       if (conn.next === ws) {
         // the replacement did not open: wait before the next try, stop using a frozen socket
         conn.next = null;
         conn.hopAfter = this.clock.now() + backoff(conn.hopFails++);
-        if (conn.unconfirmed.size && conn.up) {
+        if (!conn.ws) this.retry(conn);
+        else if (conn.unconfirmed.size && conn.up) {
           conn.up = false;
           this.changed();
           if (conn.timer) this.clock.clearTimeout(conn.timer);
@@ -368,7 +384,7 @@ export class NostrPath implements Path {
       conn.ws = null;
       conn.up = false;
       this.changed();
-      this.retry(conn);
+      if (!conn.next) this.retry(conn);
     };
     ws.onerror = () => {
       /* close follows */
@@ -463,7 +479,7 @@ export class NostrPath implements Path {
     const e = raw as Partial<NostrEvent> | null;
     if (!e || typeof e.id !== 'string' || typeof e.content !== 'string' || e.kind !== EPHEMERAL_KIND || !Array.isArray(e.tags)) return;
     if (e.content.length > Math.ceil(this.maxFrame / 3) * 4 + 4) return;
-    if (!e.tags.some((t) => Array.isArray(t) && t[0] === 't' && (t[1] === this.myTopic || t[1] === this.roomTopic))) return;
+    if (!e.tags.some((t) => Array.isArray(t) && t[0] === 't' && (t[1] === this.myTopic || t[1] === this.room.topic))) return;
     if (!this.seen.add(e.id)) return;
     const frame = fromB64(e.content);
     if (frame) this.events.emit('frame', frame, null);
@@ -489,6 +505,30 @@ export class NostrPath implements Path {
     if (conn.unconfirmed.size > 200) conn.unconfirmed.delete(conn.unconfirmed.keys().next().value as string);
   }
 
+  private recipients(route: Route): Conn[] {
+    const live = this.conns.filter((c) => c.up && !c.dead);
+    const n = Math.min(live.length, route === this.room ? this.fanout * 2 : this.fanout);
+    if (n === live.length) return live;
+    const turn = route.turn++;
+    const rotate = (relays: Conn[], count: number) => Array.from({ length: count }, (_, i) => relays[(turn * count + i) % relays.length]);
+    // Repeating room hellos cover every live relay, including those recovered after a freeze.
+    if (route === this.room) return rotate(live, n);
+    const hinted = live.filter((c) => c.index < 31 && route.mask & (1 << c.index));
+    let preferred = hinted.length ? hinted : live;
+    const smooth = preferred.filter((c) => c.freezes === 0);
+    if (smooth.length >= n) preferred = smooth;
+    if (preferred.length === live.length) return rotate(live, n);
+    // Positions can mean different relays on each peer. Reserve a rotating fallback slot,
+    // alternating with the preference when fanout is one. Each peer has an independent turn.
+    const fallback = live.filter((c) => !preferred.includes(c));
+    if (n === 1) {
+      const relays = turn % 2 ? fallback : preferred;
+      return [relays[Math.floor(turn / 2) % relays.length]];
+    }
+    const count = Math.min(n - 1, preferred.length);
+    return [...rotate(preferred, count), ...rotate(fallback, n - count)];
+  }
+
   send(to: PeerId | null, frame: Uint8Array): boolean {
     if (this.closed) return false;
     if (frame.length > this.maxFrame) throw new Error(`nostr path: frame ${frame.length} > ${this.maxFrame}`);
@@ -497,24 +537,10 @@ export class NostrPath implements Path {
       if (this.pending.length > 32) this.pending.shift();
       return true;
     }
-    const topic = to === null ? this.roomTopic : this.topicOf(to);
-    const ev = signEvent(this.secret, { kind: EPHEMERAL_KIND, created_at: Math.floor(this.clock.now() / 1000), tags: [['t', topic]], content: toB64(frame) }, this.ctx.random);
+    const route = to === null ? this.room : this.routeOf(to);
+    const ev = signEvent(this.secret, { kind: EPHEMERAL_KIND, created_at: Math.floor(this.clock.now() / 1000), tags: [['t', route.topic]], content: toB64(frame) }, this.ctx.random);
     const text = JSON.stringify(['EVENT', ev]);
-    let live = this.conns.filter((c) => c.up && !c.dead);
-    // prefer the relays the recipient said it listens on
-    const mask = to === null ? 0 : (this.peerMasks.get(to) ?? 0);
-    if (mask) {
-      const both = live.filter((c) => c.index < 31 && mask & (1 << c.index));
-      if (both.length) live = both;
-    }
-    // relays whose sockets never froze first: no hops, no waiting for a fresh socket
-    const smooth = live.filter((c) => c.freezes === 0);
-    if (smooth.length >= this.fanout) live = smooth;
-    // room-wide frames (hellos) take more relays in rotation: a newcomer may listen on any of them,
-    // and hellos repeat, so every relay gets its share
-    const n = Math.min(live.length, to === null ? this.fanout * 2 : this.fanout);
-    for (let i = 0; i < n; i++) this.write(live[(this.turn + i) % live.length], text, ev.id);
-    this.turn = (this.turn + n) % Math.max(1, live.length);
+    for (const conn of this.recipients(route)) this.write(conn, text, ev.id);
     return true;
   }
 

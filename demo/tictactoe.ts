@@ -1,6 +1,6 @@
-import { createTurnMatch, inviteLink, parseHostHint, parseRoomCode, type TurnEngine, type TurnMatch, type Hosted } from '../src/index.js';
+import { createTurnMatch, defaultStorage, inviteLink, parseHostHint, parseRoomCode, SafeStore, type TurnEngine, type TurnMatch, type Hosted } from '../src/index.js';
 import { defineHostlessElements } from '../src/ui/index.js';
-import { $, connectOptions, expose, savedRole, storageRelays } from './common.js';
+import { $, connectOptions, expose, savedRole, storageRelays, useLobby } from './common.js';
 
 defineHostlessElements();
 
@@ -31,8 +31,9 @@ const ticTacToe: TurnEngine<Ttt, number, { name: string }> = {
 };
 
 const APP = { id: 'hostless-demo-ttt', protocol: 1 };
-const name = localStorage.getItem('demo:name') || `Player ${Math.floor(Math.random() * 900 + 100)}`;
-localStorage.setItem('demo:name', name);
+const store = new SafeStore(defaultStorage());
+const name = store.get('demo:name') || `Player ${Math.floor(Math.random() * 900 + 100)}`;
+store.set('demo:name', name);
 
 let match: Hosted<TurnMatch<Ttt, number, { name: string }>> | null = null;
 
@@ -41,7 +42,11 @@ for (let i = 0; i < 9; i++) {
   const b = document.createElement('button');
   b.dataset.cell = String(i);
   b.setAttribute('aria-label', `cell ${i + 1}`);
-  b.addEventListener('click', () => match?.move(i));
+  b.addEventListener('click', () => {
+    const error = $('#error');
+    error.textContent = '';
+    if (!match?.move(i) && !error.textContent) error.textContent = 'Move rejected. Check whose turn it is.';
+  });
   board.append(b);
 }
 
@@ -72,11 +77,10 @@ function render() {
   expose('__ttt', { phase, state: s, mySeat: mine, history: match.history.length, matchId: match.matchId, route: match.room.getPeers()[0]?.route ?? null, result: match.result });
 }
 
-async function start(code: string, role: 'host' | 'guest') {
-  $('#lobby-card').hidden = true;
-  $('#game').hidden = false;
+const start = useLobby('#game', async ({ code, role: requested, link }) => {
+  const role = savedRole(APP.id, code) ?? requested;
   // guests follow only the host named in the invite link (if it names one)
-  match = await createTurnMatch({ app: APP, code, role, engine: ticTacToe, meta: { name }, host: role === 'guest' ? parseHostHint(location.href) : null, mailboxRelays: storageRelays(), ...connectOptions() });
+  match = await createTurnMatch({ app: APP, code, role, engine: ticTacToe, meta: { name }, host: role === 'guest' ? parseHostHint(link) : null, mailboxRelays: storageRelays(), ...connectOptions() });
   if (role === 'host') {
     const link = inviteLink(code, { host: match.room.peerId });
     const button = $('#invite');
@@ -85,13 +89,16 @@ async function start(code: string, role: 'host' | 'guest') {
   }
   $('#link').hidden = false;
   ($('#link') as HTMLElement & { room: unknown }).room = match.room;
+  match.on('storage-error', () => {
+    $('#error').textContent = 'Move not saved. Check browser storage and try again.';
+  });
   match.on('change', render);
   match.room.on('peer-join', render);
   match.room.on('route', render);
   match.on('result', () => match!.settle());
   if (match.phase === 'lobby') match.ready({ name });
   render();
-}
+});
 
 $('#leave').addEventListener('click', async () => {
   await match?.close();
@@ -101,13 +108,7 @@ $('#again').addEventListener('click', () => {
   location.href = location.pathname;
 });
 
-const lobby = $('#lobby');
-lobby.addEventListener('hostless-room', (e) => {
-  const { code, role } = (e as CustomEvent<{ code: string; role: 'host' | 'guest' }>).detail;
-  history.replaceState(null, '', `#room=${code}`);
-  void start(code, savedRole(APP.id, code) ?? role);
-});
 const params = new URLSearchParams(location.search);
 const fromLink = parseRoomCode(location.href);
 const forced = params.get('role') === 'host' ? 'host' : params.get('autojoin') === '1' ? 'guest' : null;
-if (fromLink && (savedRole(APP.id, fromLink) || forced)) void start(fromLink, savedRole(APP.id, fromLink) ?? forced!);
+if (fromLink && (savedRole(APP.id, fromLink) || forced)) void start({ code: fromLink, role: forced ?? 'guest', link: location.href });

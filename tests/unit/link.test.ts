@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { Link, type LinkOptions } from '../../src/room/link.js';
-import { decodeSegment, SegType } from '../../src/room/segments.js';
+import { decodeSegment, FLAG_FIRST, FLAG_LAST, SegType } from '../../src/room/segments.js';
 import { ManualClock } from '../../src/util/timers.js';
 import { seededRandom } from '../../src/testing/memory-network.js';
 
@@ -19,7 +19,7 @@ interface Chan {
   frames: number;
 }
 
-function harness(chans: Partial<Chan>[], seed = 1, opts: LinkOptions = {}) {
+function harness(chans: Partial<Chan>[], seed = 1, opts: LinkOptions = {}, optsB = opts) {
   const clock = new ManualClock(0);
   const rnd = seededRandom(seed);
   const paths: Chan[] = chans.map((c, i) => ({
@@ -59,7 +59,7 @@ function harness(chans: Partial<Chan>[], seed = 1, opts: LinkOptions = {}) {
       deliver: (v) => got[me].push(v),
       staleTarget: () => {},
       bye: () => byes[me]++,
-    }, clock, opts);
+    }, clock, me === 'a' ? opts : optsB);
   links.a = make('a', 'b');
   links.b = make('b', 'a');
   const ticker = clock.setInterval(() => {
@@ -78,6 +78,103 @@ describe('link', () => {
     h.clock.advance(1000);
     expect(h.got.b).toEqual(Array.from({ length: 20 }, (_, i) => ({ i })));
     expect(h.a.idle).toBe(true);
+  });
+
+  it('treats transmissions and ping timestamps at clock zero as real', () => {
+    const h = harness([{ direct: true }]);
+    h.a.pathUp('p0');
+    h.a.send(1);
+    h.a.send(2);
+    h.clock.advance(80);
+    expect(h.a.rttOf('p0')).toBe(40);
+    expect(h.paths[0].dataSegments).toBe(2);
+    expect(h.a.idle).toBe(true);
+  });
+
+  it('reports a direct-path hole at maturity even when no more data arrives', () => {
+    const h = harness([{ direct: true, latency: 5 }]);
+    h.a.pathUp('p0');
+    h.clock.advance(20);
+    h.paths[0].silent = true;
+    h.a.send(1);
+    h.paths[0].silent = false;
+    h.a.send(2);
+    h.clock.advance(140);
+    expect(h.got.b).toEqual([]);
+    h.clock.advance(60); // after holeMs, before minRtoMs
+    expect(h.got.b).toEqual([1, 2]);
+    expect(h.a.stats.retransmits).toBe(1);
+    expect(h.a.idle).toBe(true);
+  });
+
+  it('cancels the pending hole report when the missing segment arrives first', () => {
+    const h = harness([{ direct: true, latency: 60 }]);
+    h.stop();
+    h.a.send(1);
+    h.paths[0].latency = 0;
+    h.a.send(2);
+    h.clock.advance(30); // the initial ACK has left; the hole has not matured
+    expect(h.a.idle).toBe(false);
+    h.clock.advance(60);
+    expect(h.got.b).toEqual([1, 2]);
+    expect(h.a.idle).toBe(true);
+    expect(h.clock.pending).toBe(0);
+  });
+
+  it('fast retransmits holes seen at clock zero without treating repeated SACKs as liveness', () => {
+    const h = harness([{ latency: 0 }]);
+    h.paths[0].silent = true;
+    h.a.send(1);
+    h.paths[0].silent = false;
+    h.a.send(2);
+    h.clock.advance(200); // relay ack delay exceeds holeMs
+    expect(h.a.stats.retransmits).toBe(1);
+    expect(h.got.b).toEqual([1, 2]);
+    h.b.stop();
+    const sack = { t: SegType.Ack as const, fs: h.b.mySid, ts: h.a.mySid, ack: 0, missing: [1] };
+    for (let i = 0; i < 3; i++) {
+      h.clock.advance(200);
+      h.a.receive('p0', sack);
+      expect(h.a.lastHeard).toBe(0);
+    }
+    expect(h.a.stats.retransmits).toBe(1);
+    h.clock.advance(100);
+    h.a.receive('p0', { ...sack, ack: 2, missing: [] });
+    expect(h.a.lastHeard).toBe(h.clock.now());
+    expect(h.a.idle).toBe(true);
+  });
+
+  it('ignores acknowledgements beyond the sent window, including piggybacked ones', () => {
+    const h = harness([{ silent: true }], 1, { windowRelay: 1 });
+    h.a.send(1);
+    h.a.send(2);
+    h.clock.advance(100);
+    const header = { fs: h.b.mySid, ts: h.a.mySid, ack: 2 };
+    h.a.receive('p0', { ...header, t: SegType.Ack, missing: [] });
+    expect(h.a.lastHeard).toBe(0);
+    h.a.receive('p0', { ...header, t: SegType.Data, seq: 1, flags: FLAG_FIRST | FLAG_LAST, payload: new Uint8Array([49]) });
+    expect(h.got.a).toEqual([1]);
+    expect(h.a.queued).toBe(2);
+    h.clock.advance(100);
+    h.a.receive('p0', { ...header, t: SegType.Ack, ack: 1, missing: [] });
+    expect(h.a.queued).toBe(1);
+    expect(h.a.lastHeard).toBe(h.clock.now());
+  });
+
+  it('cancels a delayed ACK when its path goes down without losing sequence state', () => {
+    const h = harness([{ latency: 0 }]);
+    h.stop();
+    h.a.send('first');
+    h.clock.advance(0);
+    expect(h.clock.pending).toBe(1);
+    h.b.pathDown('p0');
+    expect(h.clock.pending).toBe(0);
+    h.clock.advance(300);
+    h.b.pathUp('p0');
+    h.a.pathUp('p0');
+    h.clock.advance(300);
+    expect(h.a.idle).toBe(true);
+    expect(h.got.b).toEqual(['first']);
   });
 
   it('delivers exactly once, in order, under loss, duplication and reordering', () => {
@@ -187,6 +284,32 @@ describe('link', () => {
     expect(h.paths[0].dataSegments).toBeLessThan(Math.ceil(JSON.stringify(level).length / 2281));
   });
 
+  it('accepts direct-size segments even when the receiver also uses a 2400-byte relay', () => {
+    const h = harness([{ direct: true }], 1, { segmentBytes: 15_881, compressAbove: Infinity }, { segmentBytes: 2281 });
+    h.a.pathUp('p0');
+    h.b.pathUp('p0');
+    const reliable = 'r'.repeat(20_000);
+    const unreliable = 'u'.repeat(15_000);
+    expect(h.a.send(reliable)).toBe(true);
+    expect(h.a.send(unreliable, false)).toBe(true);
+    h.clock.advance(500);
+    expect(h.got.b).toEqual([reliable, unreliable]);
+    expect(h.a.idle).toBe(true);
+  });
+
+  it('rejects oversized inbound segments before updating counters or liveness', () => {
+    const h = harness([{ direct: true }]);
+    h.clock.advance(10);
+    const header = { fs: h.a.mySid, ts: h.b.mySid, payload: new Uint8Array(16_385) };
+    h.b.receive('p0', { ...header, t: SegType.Data, seq: 1, ack: 0, flags: FLAG_FIRST | FLAG_LAST });
+    h.b.receive('p0', { ...header, t: SegType.Unreliable, n: 1 });
+    expect(h.b.lastHeard).toBe(0);
+    h.a.send('first');
+    h.a.send('cursor', false);
+    h.clock.advance(100);
+    expect(h.got.b).toEqual(['first', 'cursor']);
+  });
+
   it('keeps relay bursts inside the send window', () => {
     const h = harness([{ name: 'r', latency: 300 }], 3, { segmentBytes: 200, windowRelay: 8, compressAbove: 1e9 });
     h.a.pathUp('r');
@@ -231,6 +354,16 @@ describe('link', () => {
     expect(h.got.b).toEqual([{ cursor: 2 }]);
   });
 
+  it('refuses oversized unreliable messages instead of promoting them to reliable', () => {
+    const h = harness([{ direct: true }], 1, { segmentBytes: 64 });
+    // Unreliable has five more payload bytes than data; two are JSON quotes.
+    expect(h.a.send('x'.repeat(67), false)).toBe(true);
+    expect(h.a.send('x'.repeat(68), false)).toBe(false);
+    expect(h.a.idle).toBe(true);
+    h.clock.advance(100);
+    expect(h.got.b).toEqual(['x'.repeat(67)]);
+  });
+
   it('refuses when the queue is full instead of dropping silently', () => {
     const h = harness([{ name: 'r', alive: true, silent: true }], 1, { maxQueued: 10, segmentBytes: 100, compressAbove: 1e9 });
     h.a.pathUp('r');
@@ -242,9 +375,12 @@ describe('link', () => {
     const h = harness([{ name: 'd', direct: true }]);
     h.a.pathUp('d');
     h.b.pathUp('d');
+    h.clock.advance(100);
+    const heard = h.b.lastHeard;
     h.a.bye();
     h.clock.advance(100);
     expect(h.byes.b).toBe(1);
+    expect(h.b.lastHeard).toBe(heard);
   });
 
   it('ignores segments from another session of the peer', () => {
