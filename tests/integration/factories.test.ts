@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { createHostAuthority, createTurnMatch, HostlessError, joinRoom } from '../../src/connect.js';
-import { MemoryStorage } from '../../src/storage/kv.js';
+import { createHostAuthority, createReplica, createTurnMatch, HostlessError, joinRoom } from '../../src/connect.js';
+import { MemoryStorage, openSeat, savedRole } from '../../src/index.js';
 import { MemoryLocks } from '../../src/storage/locks.js';
 import { FakeNostrNetwork } from '../../src/testing/fake-nostr-relay.js';
 import { Mailbox } from '../../src/mailbox.js';
@@ -10,6 +10,91 @@ import { raceTo } from '../engines.js';
 const common = { app: APP, code: CODE, leaveOnPageHide: false, kdfIterations: 1000 };
 
 describe('public session factories', () => {
+  it('resolves saved roles by session and host pin, without acquiring a seat', async () => {
+    const storage = new MemoryStorage();
+    const locks = new MemoryLocks();
+    const opts = { app: APP.id, room: CODE, storage, locks };
+    const host = await openSeat({ ...opts, role: 'host' });
+    const hint = host!.peerId.slice(0, 16).toUpperCase();
+    const different = hint.startsWith('A') ? 'bbbbbbbb' : 'aaaaaaaa';
+    expect(savedRole(APP.id, CODE, { storage, host: hint })).toBe('host');
+    expect(savedRole(APP.id, CODE, { storage, host: different })).toBeNull();
+    expect(savedRole(APP.id, CODE, { storage, session: 'authority' })).toBeNull();
+    const guest = await openSeat({ ...opts, role: 'guest' });
+    const authority = await openSeat({ ...opts, role: 'authority:guest' });
+    expect(savedRole(APP.id, CODE, { storage })).toBe('host');
+    expect(savedRole(APP.id, CODE, { storage, host: different })).toBe('guest');
+    expect(savedRole(APP.id, CODE, { storage, session: 'authority' })).toBe('guest');
+    expect(savedRole(APP.id, 'OTHER', { storage })).toBeNull();
+    await Promise.all([host!.release(), guest!.release(), authority!.release()]);
+  });
+
+  it('snapshots seat identity inputs and the injected clock before async setup', async () => {
+    const w = world();
+    const opts = { ...common, app: { ...APP }, doc: 'first', clock: w.clock, storage: new MemoryStorage(), locks: new MemoryLocks(), paths: [w.net.path('direct')] };
+    const pending = createReplica(opts);
+    opts.doc = 'second';
+    opts.code = 'MNPQRSTUVW';
+    opts.app.id = 'other-game';
+    const doc = await pending;
+    expect([doc.doc, doc.room.code, doc.room.app.id]).toEqual(['first', CODE, APP.id]);
+    expect(doc.seat?.record.createdAt).toBe(w.clock.now());
+    expect(doc.seat?.record.role).toBe('replica:first');
+    await Promise.all([doc.close(), w.run(500)]);
+  });
+
+  it('shares the same close operation with a synchronous stop listener', async () => {
+    const w = world();
+    const m = await createTurnMatch({ ...common, role: 'host', persist: false, engine: raceTo(3, 2), clock: w.clock,
+      paths: [w.net.path('direct')], mailbox: false });
+    let nested: Promise<void> | undefined;
+    m.on('stop', () => { nested = m.close(); });
+    const outer = m.close();
+    await Promise.all([outer, w.run(500)]);
+    expect(nested).toBe(outer);
+    expect(m.room.status).toBe('closed');
+  });
+
+  it.each(['turn', 'authority'] as const)('never substitutes a volatile host for a pinned %s seat', async (session) => {
+    const w = world();
+    const storage = new MemoryStorage(), locks = new MemoryLocks();
+    const role = session === 'turn' ? 'host' : 'authority:host';
+    const seat = await openSeat({ app: APP.id, room: CODE, role, storage, locks });
+    const host = seat!.peerId.slice(0, 16).toUpperCase();
+    await seat!.release();
+    expect(savedRole(APP.id, CODE, { storage, host, session })).toBe('host');
+    const create = (manager: MemoryLocks | null) => {
+      const opts = { ...common, storage, host, locks: manager, role: 'host' as const, paths: [w.net.path('direct')] };
+      return session === 'turn' ? createTurnMatch({ ...opts, engine: raceTo(3, 2), mailbox: false }) :
+        createHostAuthority({ ...opts, engine: { init: () => 1, apply: () => null } });
+    };
+    await expect(create(null)).rejects.toMatchObject({ code: 'host-mismatch' });
+    const resumed = await create(locks);
+    expect(resumed.room.peerId).toBe(seat!.peerId);
+    await resumed.close();
+  });
+
+  it.each(['replica', 'authority', 'turn'])('does not replay a %s journal under a different protocol', async (kind) => {
+    const w = world();
+    const storage = new MemoryStorage(), locks = new MemoryLocks();
+    const create = async (protocol: number | string) => {
+      const opts = { ...common, app: { ...APP, protocol }, storage, locks, role: 'host' as const, paths: [w.net.path('direct')] };
+      if (kind === 'turn') return createTurnMatch({ ...opts, engine: raceTo(3, 2), mailbox: false });
+      if (kind === 'authority') return createHostAuthority({ ...opts, engine: { init: () => 1, apply: () => null } });
+      return createReplica(opts);
+    };
+    const first = await create(1);
+    if ('push' in first) first.push(5);
+    if ('ready' in first) first.ready({ ok: true });
+    await first.close();
+    const before = storage.getItem(first.seat!.key);
+    await expect(create('1')).rejects.toMatchObject({ code: 'protocol-mismatch' });
+    expect(storage.getItem(first.seat!.key)).toBe(before);
+    const restored = await create(1);
+    expect(restored.room.peerId).toBe(first.room.peerId);
+    await restored.close();
+  });
+
   it('distinguishes no-path from seat-busy', async () => {
     for (const paths of [[], [async () => { throw Error('unavailable'); }]]) {
       await expect(joinRoom({ ...common, paths })).rejects.toMatchObject({ name: 'HostlessError', code: 'no-path' });
@@ -33,6 +118,38 @@ describe('public session factories', () => {
     const turn = await createTurnMatch({ ...opts, seats: 9, engine: raceTo(3, 9), mailbox: false });
     const host = await createHostAuthority({ ...opts, engine: { init: () => 0, apply: () => null } });
     expect(sizes).toEqual([9, 16]);
+    await Promise.all([turn.close(), host.close(), w.run(500)]);
+  });
+
+  it('respects session options in the one-call helpers', async () => {
+    const w = world();
+    const opts = { ...common, persist: false, clock: w.clock, paths: [w.net.path('direct')], channel: 'paint', batchMs: 200, maxOps: 1 };
+    const a = await createReplica(opts);
+    const b = await createReplica(opts);
+    await w.run(1000);
+    const received: string[] = [];
+    b.room.on('message', (m) => received.push(m.channel));
+    expect(a.push(1)).not.toBeNull();
+    expect(a.push(2)).toBeNull();
+    await w.run(100);
+    expect(b.size).toBe(0);
+    await w.run(200);
+    expect(b.size).toBe(1);
+    expect(received).toContain('paint');
+    await Promise.all([a.close(), b.close(), w.run(500)]);
+  });
+
+  it('routes turn and authority protocols on custom channels', async () => {
+    const w = world();
+    const opts = { ...common, persist: false, clock: w.clock, paths: [w.net.path('direct')] };
+    const observer = await w.join({ media: ['direct'] });
+    const channels = new Set<string>();
+    observer.on('message', (m) => channels.add(m.channel));
+    const turn = await createTurnMatch({ ...opts, channel: 'chess', role: 'guest', engine: raceTo(3, 2), mailbox: false });
+    const host = await createHostAuthority({ ...opts, channel: 'race', role: 'host', engine: { init: () => 1, apply: () => null } });
+    turn.ready({ ok: true });
+    await w.run(2000);
+    expect(channels).toEqual(new Set(['chess', 'race']));
     await Promise.all([turn.close(), host.close(), w.run(500)]);
   });
 

@@ -106,9 +106,12 @@ export function decodeSegment(bytes: Uint8Array): Segment | null {
       return { t: SegType.Ack, fs, ts, ack: view.getUint32(17), missing };
     }
     case SegType.Ping:
-    case SegType.Pong:
+    case SegType.Pong: {
       if (bytes.length !== SEG_HEADER + 9) return null;
-      return { t: bytes[0] as SegType.Ping | SegType.Pong, fs, ts, t0: view.getFloat64(17), path: bytes[25] };
+      const t0 = view.getFloat64(17);
+      if (!Number.isFinite(t0)) return null;
+      return { t: bytes[0] as SegType.Ping | SegType.Pong, fs, ts, t0, path: bytes[25] };
+    }
     case SegType.Unreliable:
       if (bytes.length < SEG_HEADER + 4) return null;
       return { t: SegType.Unreliable, fs, ts, n: view.getUint32(17), payload: bytes.subarray(SEG_HEADER + 4) };

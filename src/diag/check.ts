@@ -4,8 +4,8 @@
  * Ported in spirit from influence-web `connCheck.ts`.
  */
 import { generateSecret } from '../crypto/schnorr.js';
-import { randomHex, toHex } from '../util/bytes.js';
-import { signEvent } from '../nostr/event.js';
+import { equalBytes, randomHex, toHex } from '../util/bytes.js';
+import { signEvent, verifyEvent } from '../nostr/event.js';
 import { defaultWsFactory, type WsFactory, type WsLike } from '../nostr/socket.js';
 import { MqttClient } from '../paths/mqtt-client.js';
 import { realClock } from '../util/timers.js';
@@ -14,9 +14,9 @@ import { DEFAULT_MQTT_BROKERS, DEFAULT_NOSTR_RELAYS, DEFAULT_STUN } from '../pat
 export interface EndpointResult {
   url: string;
   ok: boolean;
-  /** socket open time, ms */
+  /** Time to socket open (Nostr) or successful CONNACK (MQTT), ms. */
   connectMs: number | null;
-  /** a message sent through it came back after, ms */
+  /** Time from publishing the probe to receiving its matching echo, ms. */
   echoMs: number | null;
   error: string | null;
 }
@@ -48,11 +48,14 @@ export function checkNostrRelay(url: string, ws: WsFactory = defaultWsFactory, t
     const t0 = performance.now();
     const res: EndpointResult = { url, ok: false, connectMs: null, echoMs: null, error: null };
     let socket: WsLike | null = null;
+    let publishTimer: ReturnType<typeof setTimeout> | undefined;
+    let eventId: string | undefined;
     let finished = false;
     const done = (error: string | null) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      clearTimeout(publishTimer);
       res.error = error;
       res.ok = error === null;
       try {
@@ -73,20 +76,28 @@ export function checkNostrRelay(url: string, ws: WsFactory = defaultWsFactory, t
       return;
     }
     socket.onopen = () => {
+      if (finished) return;
       res.connectMs = elapsed(t0);
-      socket!.send(JSON.stringify(['REQ', sub, { kinds: [25050], '#t': [topic], limit: 0 }]));
+      try {
+        socket!.send(JSON.stringify(['REQ', sub, { kinds: [25050], '#t': [topic], limit: 0 }]));
+      } catch (error) {
+        return done(String(error));
+      }
       const ev = signEvent(generateSecret(), { kind: 25050, created_at: Math.floor(Date.now() / 1000), tags: [['t', topic]], content: 'hostless connection check' });
       // give the subscription a moment to register on the relay
-      setTimeout(() => {
+      eventId = ev.id;
+      publishTimer = setTimeout(() => {
+        if (finished) return;
         try {
           sentAt = performance.now();
           socket!.send(JSON.stringify(['EVENT', ev]));
-        } catch {
-          /* closed */
+        } catch (error) {
+          done(String(error));
         }
       }, 300);
     };
     socket.onmessage = ({ data }) => {
+      if (finished) return;
       let m: unknown;
       try {
         m = JSON.parse(String(data));
@@ -95,9 +106,11 @@ export function checkNostrRelay(url: string, ws: WsFactory = defaultWsFactory, t
       }
       if (!Array.isArray(m)) return;
       if (m[0] === 'EVENT' && m[1] === sub && sentAt !== null) {
-        res.echoMs = elapsed(sentAt);
+        const echoMs = elapsed(sentAt);
+        if (m[2]?.id !== eventId || !verifyEvent(m[2])) return;
+        res.echoMs = echoMs;
         done(null);
-      } else if (m[0] === 'OK' && m[2] === false) done(`refused: ${String(m[3] ?? '')}`);
+      } else if (m[0] === 'OK' && m[1] === eventId && m[2] === false) done(`refused: ${String(m[3] ?? '')}`);
       else if (m[0] === 'CLOSED' && m[1] === sub) done(`subscription closed: ${String(m[2] ?? '')}`);
     };
     socket.onclose = () => done(res.connectMs === null ? 'connection failed' : 'closed');
@@ -111,6 +124,7 @@ export function checkMqttBroker(url: string, ws: WsFactory = defaultWsFactory, t
     const res: EndpointResult = { url, ok: false, connectMs: null, echoMs: null, error: null };
     const client = new MqttClient(url, { clientId: `hlcheck${randomHex(6)}`, ws, clock: realClock, connectTimeoutMs: timeoutMs });
     const topic = `hostless/check/${randomHex(8)}`;
+    const probe = new Uint8Array([1, 2, 3]);
     let sentAt: number | null = null;
     let finished = false;
     const done = (error: string | null) => {
@@ -129,10 +143,10 @@ export function checkMqttBroker(url: string, ws: WsFactory = defaultWsFactory, t
     });
     client.events.on('subscribed', () => {
       sentAt = performance.now();
-      client.publish(topic, new Uint8Array([1, 2, 3]));
+      client.publish(topic, probe);
     });
-    client.events.on('message', (t) => {
-      if (t !== topic || sentAt === null) return;
+    client.events.on('message', (t, payload) => {
+      if (t !== topic || sentAt === null || !equalBytes(probe, payload)) return;
       res.echoMs = elapsed(sentAt);
       done(null);
     });
@@ -179,8 +193,12 @@ export function gatherCandidates(stun: readonly string[], rtc: typeof RTCPeerCon
       resolve(out);
       return;
     }
+    let finished = false;
     const finish = () => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
+      pc.onicecandidate = null;
       try {
         pc.close();
       } catch {
@@ -193,10 +211,14 @@ export function gatherCandidates(stun: readonly string[], rtc: typeof RTCPeerCon
       if (!e.candidate) return finish();
       if (e.candidate.candidate) out.push(e.candidate.candidate);
     };
-    pc.createDataChannel('probe');
-    pc.createOffer()
-      .then((o) => pc.setLocalDescription(o))
-      .catch(finish);
+    try {
+      pc.createDataChannel('probe');
+      pc.createOffer()
+        .then((o) => finished ? undefined : pc.setLocalDescription(o))
+        .catch(finish);
+    } catch {
+      finish();
+    }
   });
 }
 

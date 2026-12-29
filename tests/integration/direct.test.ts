@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { collect, world } from '../helpers.js';
 import { FakeTrystero } from '../../src/testing/fake-trystero.js';
-import { directPath } from '../../src/paths/direct.js';
-import { broadcastPath } from '../../src/paths/broadcast.js';
+import { directPath, type DirectPath } from '../../src/paths/direct.js';
+import { broadcastPath, type BroadcastPath } from '../../src/paths/broadcast.js';
 import { joinRoom } from '../../src/room/room.js';
 import { roomSecrets } from '../../src/room/secrets.js';
 
@@ -72,6 +72,41 @@ describe('direct path (Trystero)', () => {
     expect(got).toEqual(['relayed']);
   });
 
+  it('does not open a ghost channel when a peer leaves during signaling', async () => {
+    const { w, tr } = setup();
+    const paths = [directPath({ joinRoom: tr.joinRoom })];
+    const a = await w.join({ paths });
+    const b = await w.join({ paths });
+    const leaving = a.leave();
+    await w.run(1000);
+    await leaving;
+    expect(b.pathInfo()[0]).toMatchObject({ up: false, status: { channels: 0 } });
+  });
+
+  it('does not report extra disconnects while closing an active direct path', async () => {
+    const { w, tr } = setup();
+    const paths = [directPath({ joinRoom: tr.joinRoom })];
+    const a = await w.join({ paths });
+    await w.join({ paths });
+    await w.run(500);
+    const downs: string[] = [];
+    a.on('path', (p) => { if (!p.up) downs.push(p.name); });
+    const [path] = (a as unknown as { paths: DirectPath[] }).paths;
+    path.close();
+    expect(downs).toEqual(['direct']);
+  });
+
+  it('bounds bindings when identities churn on one channel', async () => {
+    const { w, tr, join } = setup();
+    const a = await join();
+    await join();
+    await w.run(500);
+    const [path] = (a as unknown as { paths: DirectPath[] }).paths;
+    for (let i = 0; i < 500; i++) path.bind(`identity-${i}`, tr.ids[1]);
+    expect(path.reachable('identity-499')).toBe(true);
+    expect(path.status().bound).toBeLessThanOrEqual(256);
+  });
+
   it('is simply never up without WebRTC', async () => {
     const { w } = setup();
     const room = await w.join({ paths: [directPath(), w.net.path('relay')] });
@@ -81,6 +116,19 @@ describe('direct path (Trystero)', () => {
 });
 
 describe('broadcast path (same-browser tabs)', () => {
+  it('does not mark a sender reachable on an unauthenticated tab envelope', async () => {
+    const w = world();
+    const room = await w.join({ paths: [broadcastPath()] });
+    const [path] = (room as unknown as { paths: BroadcastPath[] }).paths;
+    const channel = (path as unknown as { channel: BroadcastChannel }).channel;
+    try {
+      channel.onmessage!(new MessageEvent('message', { data: { hl: 1, from: 'unverified', to: null, frame: Uint8Array.of(42) } }));
+      expect(path.reachable('unverified')).toBe(false);
+    } finally {
+      path.close();
+    }
+  });
+
   it('links two rooms through BroadcastChannel', async () => {
     const secrets = await roomSecrets('bc-game', 'ABCDEFGHJK', 1000);
     const opts = { app: { id: 'bc-game', protocol: 1 }, code: 'ABCDEFGHJK', secrets, leaveOnPageHide: false, paths: [broadcastPath()] };

@@ -2,6 +2,7 @@
 // Nostr / MQTT endpoints. Run after `npm run build -- --demo` (npm run test:browser does both).
 //   node tests/browser/run.mjs [filter]
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { roomSecrets } from '../../dist/room/secrets.js';
 import { build } from 'esbuild';
@@ -32,7 +33,7 @@ async function until(what, fn, timeout = 30_000, every = 100) {
   throw new Error(`timed out waiting for ${what} (last: ${JSON.stringify(last)?.slice(0, 300)})`);
 }
 
-const server = await serve(new URL('../../demo-dist', import.meta.url).pathname, 0);
+const server = await serve(fileURLToPath(new URL('../../demo-dist', import.meta.url)), 0);
 const base = `http://127.0.0.1:${server.address().port}`;
 const relay = await startNostrRelay();
 const signal = await startNostrRelay();
@@ -101,6 +102,124 @@ async function tttPair(extra = '') {
 }
 
 const scenarios = {
+  async 'demo regression: host invite stays pinned and usable when copying is denied'() {
+    const { ctx, page } = await profile();
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    try {
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw Error('denied'); } } });
+        document.execCommand = () => false;
+      });
+      await page.goto(`${base}/tictactoe.html?role=host&paths=broadcast#room=${newCode()}`);
+      await page.waitForSelector('#game');
+      await page.click('#invite');
+      const fallback = page.locator('#game input[readonly]');
+      assert.equal(await fallback.isVisible(), true);
+      const invite = new URL(await fallback.inputValue());
+      assert.equal(invite.href, page.url());
+      assert.match(invite.hash, /^#room=[A-Z2-9]{10}&host=[a-f0-9]{16}$/);
+      assert.equal(invite.searchParams.has('role'), false);
+      assert.equal(invite.searchParams.get('paths'), 'broadcast');
+      assert.deepEqual(errors, []);
+    } finally {
+      await ctx.close();
+    }
+  },
+
+  async 'demo regression: cancelled or unrelated pointers do not paint'() {
+    const { ctx, page } = await profile();
+    try {
+      await page.goto(`${base}/canvas.html?autojoin=1&paths=broadcast#room=${newCode()}`);
+      const canvas = page.locator('#canvas');
+      await canvas.waitFor();
+      const box = await canvas.boundingBox();
+      await page.mouse.move(box.x + 5, box.y + 5);
+      await canvas.evaluate(el => el.addEventListener('pointerdown', e => { window.paintPointer = e.pointerId; }));
+      await page.mouse.down();
+      const id = await page.evaluate(() => window.paintPointer);
+      await canvas.dispatchEvent('pointermove', { pointerId: id + 1, clientX: box.x + 50, clientY: box.y + 50 });
+      await canvas.dispatchEvent('pointercancel', { pointerId: id });
+      await page.mouse.move(box.x + 100, box.y + 100);
+      await page.mouse.up();
+      assert.equal(await page.evaluate(() => window.__canvas.size), 1);
+      await page.mouse.click(box.x + 100, box.y + 100);
+      assert.equal(await page.evaluate(() => window.__canvas.size), 2);
+      assert.ok(await canvas.getAttribute('aria-label'));
+      assert.equal(await page.locator('.swatch[aria-pressed=true]').getAttribute('aria-label'), 'red');
+    } finally {
+      await ctx.close();
+    }
+  },
+
+  async 'demo regression: blocked BroadcastChannel still allows durable single-tab clicks'() {
+    const { ctx, page } = await profile();
+    try {
+      await page.addInitScript(() => {
+        window.BroadcastChannel = class { constructor() { throw new DOMException('blocked', 'SecurityError'); } };
+      });
+      await page.goto(`${base}/clicker.html?${q()}`);
+      assert.match(await page.textContent('#warning'), /one tab/);
+      await page.click('#click');
+      await page.waitForFunction(() => window.__clicker?.clicks === 1);
+      await page.reload();
+      await page.waitForFunction(() => window.__clicker?.clicks === 1);
+    } finally {
+      await ctx.close();
+    }
+  },
+
+  async 'demo regression: denied locks and failed tab notifications do not break click commits'() {
+    for (const blocked of ['locks', 'postMessage']) {
+      const { ctx, page } = await profile();
+      try {
+        await page.addInitScript((blocked) => {
+          const deny = () => { throw new DOMException('blocked', 'SecurityError'); };
+          if (blocked === 'locks') Object.defineProperty(navigator, 'locks', { get: deny });
+          else BroadcastChannel.prototype.postMessage = deny;
+        }, blocked);
+        await page.goto(`${base}/clicker.html?${q()}`);
+        await page.waitForFunction(() => window.__clicker !== undefined, null, { timeout: 3000 });
+        assert.match(await page.textContent('#warning'), /one tab/);
+        await page.click('#click');
+        await page.waitForFunction(() => window.__clicker?.clicks === 1);
+        assert.equal(await page.textContent('#error'), '');
+      } finally {
+        await ctx.close();
+      }
+    }
+  },
+
+  async 'demo regression: malformed clicker ledger fails before migration and can be repaired'() {
+    const { ctx, page } = await profile();
+    const key = 'hostless-demo-clicker:save';
+    try {
+      await page.goto(`${base}/index.html`);
+      await page.evaluate(k => localStorage.setItem(k, '{"ledger":null}'), key);
+      await page.goto(`${base}/clicker.html?${q()}`);
+      await page.getByText('Could not load progress.', { exact: false }).waitFor({ timeout: 3000 });
+      assert.ok(await page.isDisabled('#click'));
+      await page.evaluate(k => localStorage.setItem(k, '{"ledger":{"repaired":{"clicks":7}}}'), key);
+      await page.reload();
+      await page.waitForFunction(() => window.__clicker?.clicks === 7);
+    } finally {
+      await ctx.close();
+    }
+  },
+
+  async 'demo regression: unavailable IndexedDB does not leave world totals loading forever'() {
+    const { ctx, page } = await profile();
+    try {
+      await page.addInitScript(() => Object.defineProperty(window, 'indexedDB', { value: undefined }));
+      await page.goto(`${base}/clicker.html?storage=${encodeURIComponent(signal.url)}`);
+      await page.getByText('Could not load progress.', { exact: false }).waitFor();
+      assert.ok(await page.isDisabled('#click'));
+      await page.getByText('0 browsers clicked 0 times in total.').waitFor({ timeout: 3000 });
+    } finally {
+      await ctx.close();
+    }
+  },
+
   async 'a bundled bare import of hostless/ui/register registers all four elements'() {
     const { outputFiles } = await build({
       stdin: { contents: "import 'hostless/ui/register';", resolveDir: process.cwd() },
@@ -219,6 +338,7 @@ const scenarios = {
       await page.click('[data-action="create"]');
       await page.waitForSelector('#game');
       assert.equal((await tttState(page)).phase, 'lobby');
+      assert.match(await page.textContent('#game'), /cannot resume/i);
       await page.goto(`${base}/tictactoe.html?paths=`);
       await page.click('[data-action="create"]');
       await page.waitForSelector('#retry');
@@ -250,6 +370,7 @@ const scenarios = {
         await page.evaluate(() => { Storage.prototype.setItem = window.restoreWrites; });
         await page.click(target);
         assert.equal(await count(), 1);
+        if (target !== '#canvas') assert.match(await page.getAttribute(target, 'aria-label'), /cell 1: [XO]/);
         assert.equal(await page.textContent('#error'), '');
       }
     } finally {

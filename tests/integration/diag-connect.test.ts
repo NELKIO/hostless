@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { checkMqttBroker, checkNetwork, checkNostrRelay, classifyNat } from '../../src/diag/check.js';
+import { checkMqttBroker, checkNetwork, checkNostrRelay, classifyNat, gatherCandidates } from '../../src/diag/check.js';
 import { FakeNostrNetwork } from '../../src/testing/fake-nostr-relay.js';
 import { FakeMqttNetwork } from '../../src/testing/fake-mqtt-broker.js';
 import { createTurnMatch, createReplica, HostlessError } from '../../src/connect.js';
@@ -61,6 +61,64 @@ describe('network check', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('does not publish after a Nostr probe timed out', async () => {
+    vi.useFakeTimers();
+    try {
+      const nostr = new FakeNostrNetwork();
+      const relay = nostr.add('wss://slow.test');
+      const probe = checkNostrRelay(relay.url, nostr.ws, 100);
+      vi.advanceTimersByTime(10);
+      const [conn] = relay.connections;
+      const send = vi.spyOn(conn.socket, 'send');
+      vi.advanceTimersByTime(400);
+      expect(await probe).toMatchObject({ ok: false, error: 'no echo' });
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects altered echoes on both transports', async () => {
+    vi.useFakeTimers();
+    try {
+      const nostr = new FakeNostrNetwork();
+      const relay = nostr.add('wss://relay.test');
+      const mq = new FakeMqttNetwork();
+      const broker = mq.add('wss://broker.test');
+      const report = checkNetwork({
+        nostr: [relay.url], mqtt: [broker.url], rtc: null, timeoutMs: 500,
+        ws: (url, protocol) => protocol ? mq.ws(url, protocol) : nostr.ws(url),
+      });
+      vi.advanceTimersByTime(3);
+      const [n] = relay.connections;
+      const [m] = broker.connections;
+      const pushNostr = n.push.bind(n);
+      n.push = (message) => {
+        if (message[0] === 'EVENT') (message[2] as { content: string }).content = 'changed';
+        pushNostr(message);
+      };
+      const pushMqtt = m.push.bind(m);
+      m.push = (packet) => {
+        if (packet[0] >> 4 === 3) packet[packet.length - 1] ^= 1;
+        pushMqtt(packet);
+      };
+      vi.advanceTimersByTime(600);
+      expect((await report).summary.relays).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes the ICE probe immediately on synchronous setup failure', async () => {
+    const close = vi.fn();
+    class FailedRTC {
+      close = close;
+      createDataChannel() { throw new Error('disabled'); }
+    }
+    await expect(gatherCandidates([], FailedRTC as unknown as typeof RTCPeerConnection)).resolves.toEqual([]);
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it('summarises a whole check', async () => {

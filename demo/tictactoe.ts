@@ -1,6 +1,7 @@
-import { createTurnMatch, defaultStorage, inviteLink, parseHostHint, parseRoomCode, SafeStore, type TurnEngine, type TurnMatch, type Hosted } from '../src/index.js';
+import { createTurnMatch, defaultStorage, inviteLink, parseHostHint, parseRoomCode, savedRole, SafeStore, type TurnEngine, type TurnMatch, type Hosted } from '../src/index.js';
+import { copyText } from '../src/ui/base.js';
 import { defineHostlessElements } from '../src/ui/index.js';
-import { $, connectOptions, expose, savedRole, storageRelays, useLobby } from './common.js';
+import { $, connectOptions, expose, storageRelays, useLobby } from './common.js';
 
 defineHostlessElements();
 
@@ -14,7 +15,7 @@ interface Ttt {
 
 const LINES = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]];
 
-/** The whole game: hostless only needs these five functions. */
+/** Four pure game rules plus validation of lineups and moves. */
 const ticTacToe: TurnEngine<Ttt, number, { name: string }> = {
   validateLineup: (l) => typeof (l as { name?: unknown })?.name === 'string',
   validateMove: (m) => Number.isInteger(m) && (m as number) >= 0 && (m as number) < 9,
@@ -41,7 +42,6 @@ const board = $('#board');
 for (let i = 0; i < 9; i++) {
   const b = document.createElement('button');
   b.dataset.cell = String(i);
-  b.setAttribute('aria-label', `cell ${i + 1}`);
   b.addEventListener('click', () => {
     const error = $('#error');
     error.textContent = '';
@@ -59,6 +59,7 @@ function render() {
     const b = el as HTMLButtonElement;
     const v = s?.board[i] ?? null;
     b.textContent = v === null ? '' : marks[v];
+    b.setAttribute('aria-label', `cell ${i + 1}: ${v === null ? 'empty' : v === 0 ? 'X' : 'O'}`);
     b.disabled = !match!.myTurn || v !== null;
   });
   $('#players').textContent = s ? `${marks[0]} ${s.names[0]} vs ${marks[1]} ${s.names[1]}` : `Room ${match.room.code}`;
@@ -78,14 +79,29 @@ function render() {
 }
 
 const start = useLobby('#game', async ({ code, role: requested, link }) => {
-  const role = savedRole(APP.id, code) ?? requested;
-  // guests follow only the host named in the invite link (if it names one)
-  match = await createTurnMatch({ app: APP, code, role, engine: ticTacToe, meta: { name }, host: role === 'guest' ? parseHostHint(link) : null, mailboxRelays: storageRelays(), ...connectOptions() });
+  const role = savedRole(APP.id, code, { host: parseHostHint(link) }) ?? requested;
+  // Pin both guest admission and recovery of our own host identity.
+  match = await createTurnMatch({ app: APP, code, role, engine: ticTacToe, meta: { name }, host: parseHostHint(link), mailboxRelays: storageRelays(), ...connectOptions() });
+  if (!match.seat?.persistent) {
+    $('#warning').textContent = 'This browser cannot resume the match after a reload. Keep this tab open.';
+    $('#warning').hidden = false;
+  }
   if (role === 'host') {
-    const link = inviteLink(code, { host: match.room.peerId });
+    // Never pass the local role override to the invited player.
+    const base = new URL(location.href);
+    base.searchParams.delete('role');
+    const link = inviteLink(code, { base: base.href, host: match.room.peerId });
+    history.replaceState(history.state, '', link);
+    const field = $('#invite-link') as HTMLInputElement;
+    field.value = link;
     const button = $('#invite');
     button.hidden = false;
-    button.addEventListener('click', () => void navigator.clipboard?.writeText(link).then(() => (button.textContent = 'Copied ✓')));
+    button.addEventListener('click', async () => {
+      const copied = await copyText(link);
+      field.hidden = copied;
+      button.textContent = copied ? 'Copied ✓' : 'Select and copy the link above';
+      if (!copied) field.select();
+    });
   }
   $('#link').hidden = false;
   ($('#link') as HTMLElement & { room: unknown }).room = match.room;
@@ -111,4 +127,4 @@ $('#again').addEventListener('click', () => {
 const params = new URLSearchParams(location.search);
 const fromLink = parseRoomCode(location.href);
 const forced = params.get('role') === 'host' ? 'host' : params.get('autojoin') === '1' ? 'guest' : null;
-if (fromLink && (savedRole(APP.id, fromLink) || forced)) void start({ code: fromLink, role: forced ?? 'guest', link: location.href });
+if (fromLink && (savedRole(APP.id, fromLink, { host: parseHostHint(location.href) }) || forced)) void start({ code: fromLink, role: forced ?? 'guest', link: location.href });

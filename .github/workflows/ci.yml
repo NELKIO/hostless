@@ -18,6 +18,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - if: matrix.node == 22
+        run: npm run test:package
   browser:
     runs-on: ubuntu-latest
     steps:

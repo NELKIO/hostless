@@ -83,32 +83,32 @@ export class HostlessLink extends HostlessElement {
       }),
     ].join(', ');
     const title = this.tooltip();
-    const signature = JSON.stringify([this.locale, label, title, peers.map((p) => routeKind(p))]);
+    const signature = JSON.stringify([this.locale, label, title, peers.map((p) => [p.id, routeKind(p)])]);
     if (signature === this.signature && this.root.childNodes.length) return;
     this.signature = signature;
     if (title) this.setAttribute('title', title);
     else this.removeAttribute('title');
     this.live ??= el('span', { class: 'sr-only', attrs: { role: 'status', 'aria-live': 'polite' } });
     if (this.live.textContent !== `${this.t('connection')}: ${statusText}`) this.live.textContent = `${this.t('connection')}: ${statusText}`;
-    this.mount(
-      this.live,
-      el(
-        'span',
-        { class: 'pill', attrs: { part: 'pill', role: 'img', 'aria-label': label, title: title || null, 'data-status': room ? status : 'none' } },
-        el('span', { class: `state status-${room ? status : 'offline'}` }, el('span', { class: 'dot', attrs: { 'aria-hidden': 'true' } }), statusText),
-        peers.length
-          ? el(
-              'span',
-              { class: 'peers', attrs: { 'aria-hidden': 'true' } },
-              ...peers.map((p) => {
-                const badge = routeBadge(t, p);
-                badge.setAttribute('title', peerName(p));
-                badge.setAttribute('data-peer', String(p.id ?? ''));
-                return badge;
-              }),
-            )
-          : null,
-      ),
+    const pill = el(
+      'span',
+      { class: 'pill', attrs: { part: 'pill', role: 'img', 'aria-label': label, title: title || null, 'data-status': room ? status : 'none' } },
+      el('span', { class: `state status-${room ? status : 'offline'}` }, el('span', { class: 'dot', attrs: { 'aria-hidden': 'true' } }), statusText),
+      peers.length
+        ? el(
+            'span',
+            { class: 'peers', attrs: { 'aria-hidden': 'true' } },
+            ...peers.map((p) => {
+              const badge = routeBadge(t, p);
+              badge.setAttribute('title', peerName(p));
+              badge.setAttribute('data-peer', String(p.id ?? ''));
+              return badge;
+            }),
+          )
+        : null,
     );
+    const previous = this.root.querySelector('.pill');
+    if (previous) previous.replaceWith(pill);
+    else this.mount(this.live, pill);
   }
 }

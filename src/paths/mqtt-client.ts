@@ -120,7 +120,7 @@ export class MqttClient {
   private reader = new PacketReader();
   private nextId = 1;
   private subscriptions = new Map<number, { count: number; timer: unknown }>();
-  private lastRx = 0;
+  private pingSentAt: number | null = null;
   private timer: unknown = null;
   private connectTimer: unknown = null;
   private closed = false;
@@ -149,7 +149,6 @@ export class MqttClient {
       if (!bytes) return;
       const packets = this.reader.push(bytes);
       if (!packets) return this.fail('malformed packet');
-      this.lastRx = o.clock.now();
       for (const p of packets) this.onPacket(p);
     };
     ws.onclose = () => this.fail('closed');
@@ -171,13 +170,20 @@ export class MqttClient {
 
   private onPacket(p: Packet): void {
     if (this.closed) return;
+    if (!this.connected && p.type !== PacketType.Connack) return this.fail('expected CONNACK');
     switch (p.type) {
       case PacketType.Connack:
-        if (p.body.length < 2 || p.body[1] !== 0) return this.fail(`refused (${p.body[1]})`);
+        // CONNECT always requests a clean session; Session Present must be zero.
+        if (this.connected || p.flags !== 0 || p.body.length !== 2 || p.body[0] !== 0) return this.fail('invalid CONNACK');
+        if (p.body[1] !== 0) return this.fail(`refused (${p.body[1]})`);
         this.connected = true;
-        if (this.connectTimer) this.o.clock.clearTimeout(this.connectTimer);
+        if (this.connectTimer !== null) this.o.clock.clearTimeout(this.connectTimer);
         if (this.keepalive > 0) this.timer = this.o.clock.setInterval(() => this.keep(), (this.keepalive * 1000) / 3);
         this.events.emit('connect');
+        return;
+      case PacketType.Pingresp:
+        if (p.flags !== 0 || p.body.length !== 0) return this.fail('invalid PINGRESP');
+        this.pingSentAt = null;
         return;
       case PacketType.Publish: {
         const qos = (p.flags >> 1) & 3;
@@ -211,9 +217,13 @@ export class MqttClient {
 
   private keep(): void {
     const now = this.o.clock.now();
-    // no packet at all for 1.5 keepalives: the connection is dead even if the socket looks open
-    if (now - this.lastRx > this.keepalive * 1500) return this.fail('keepalive timeout');
-    this.write(packet(PacketType.Pingreq, 0));
+    // Incoming publishes alone don't prove that the broker still receives our packets.
+    if (this.pingSentAt !== null) {
+      if (now - this.pingSentAt > this.keepalive * 1500) this.fail('keepalive timeout');
+      return;
+    }
+    this.pingSentAt = now;
+    if (!this.write(packet(PacketType.Pingreq, 0))) this.fail('ping write failed');
   }
 
   subscribe(topics: string[]): void {
@@ -229,15 +239,17 @@ export class MqttClient {
 
   publish(topic: string, payload: Uint8Array): boolean {
     if (!this.connected) return false;
-    return this.write(packet(PacketType.Publish, 0, concat(str(topic), payload)));
+    const sent = this.write(packet(PacketType.Publish, 0, concat(str(topic), payload)));
+    if (!sent) this.fail('publish write failed');
+    return sent;
   }
 
   private fail(reason: string): void {
     if (this.closed) return;
     this.closed = true;
     this.connected = false;
-    if (this.timer) this.o.clock.clearInterval(this.timer);
-    if (this.connectTimer) this.o.clock.clearTimeout(this.connectTimer);
+    if (this.timer !== null) this.o.clock.clearInterval(this.timer);
+    if (this.connectTimer !== null) this.o.clock.clearTimeout(this.connectTimer);
     for (const pending of this.subscriptions.values()) this.o.clock.clearTimeout(pending.timer);
     this.subscriptions.clear();
     try {

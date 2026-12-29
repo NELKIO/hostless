@@ -1,6 +1,6 @@
 // Shared demo plumbing: options from the URL (so tests can point the demos at local relays) and the
 // "which seat do I hold for this code" logic.
-import { HostlessError, listSeats, setNetDebug, type ConnectOptions, type PathSpec } from '../src/index.js';
+import { HostlessError, setNetDebug, type ConnectOptions, type PathSpec } from '../src/index.js';
 import type { HostlessRoomDetail } from '../src/ui/index.js';
 
 const q = new URLSearchParams(location.search);
@@ -22,12 +22,6 @@ export function connectOptions(): Pick<ConnectOptions, 'paths' | 'nostr' | 'mqtt
 }
 
 export const storageRelays = (): string[] | undefined => q.get('storage')?.split(',').filter(Boolean);
-
-/** The role this browser holds for `code` (a reload of the host stays the host). */
-export function savedRole(app: string, code: string): 'host' | 'guest' | null {
-  const seat = listSeats(app).find((s) => s.room === code && (s.role === 'host' || s.role === 'guest'));
-  return (seat?.role as 'host' | 'guest' | undefined) ?? null;
-}
 
 export function $(sel: string): HTMLElement {
   const el = document.querySelector(sel);

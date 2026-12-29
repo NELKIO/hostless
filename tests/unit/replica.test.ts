@@ -12,6 +12,16 @@ type Paint = { cell: number; color: string };
 const paint = (state: Record<number, string>, op: Op<Paint>) => ({ ...state, [op.op.cell]: op.op.color });
 const EMPTY: Record<number, string> = {};
 
+function signedNumber(id: Identity, n: number, op = n): Op<number> {
+  const body = { a: id.peerId, n, l: n, at: 0, op };
+  return { ...body, sig: id.signValue({ doc: 'main', ...body }) };
+}
+
+function deliver(replica: Replica<number>, ops: Op<number>[]) {
+  const data = { v: REPLICA_PROTOCOL, t: 'ops', doc: 'main', ops };
+  replica.room.events.emit('message', { channel: 'rp', peer: ops[0].a, reliable: true, data });
+}
+
 describe('replica', () => {
   it('converges when everyone acts at once', async () => {
     const w = world();
@@ -94,6 +104,107 @@ describe('replica', () => {
     expect(sender.push('small')?.n).toBe(3);
   });
 
+  it('replays a smaller batch per peer when only one segment can be queued', async () => {
+    const w = world();
+    const join = async (maxQueued: number) => new Replica<number>({
+      room: await w.join({ link: { maxMessageBytes: 800, segmentBytes: 400, maxQueued } }), clock: w.clock, syncMs: 500,
+    });
+    const replicas = [await join(1), await join(1), await join(64)];
+    const common = Array.from({ length: 15 }, () => signedNumber(Identity.generate(), 1));
+    for (const r of replicas) deliver(r, [signedNumber(Identity.generate(), 1), ...common]);
+    await w.run(11_000);
+    expect(replicas.map((r) => r.size)).toEqual([18, 18, 18]);
+  });
+
+  it('does not expose the signed operation through validators or the seat journal', async () => {
+    const w = world();
+    const seat = (await openSeat<ReplicaJournal<Paint>>({ app: 'paint', room: 'doc', storage: new MemoryStorage(), locks: new MemoryLocks() }))!;
+    const retained: Paint[] = [];
+    const replica = new Replica<Paint>({ room: await w.join({ identity: seat.identity }), seat, clock: w.clock,
+      validate: (v) => { retained.push(v as Paint); return true; } });
+    const first = replica.push({ cell: 1, color: 'blue' })!;
+    retained[0].cell = 100;
+    seat.journal!.ops[0].op.color = 'red';
+    expect(replica.ops()).toEqual([first]);
+    replica.destroy();
+    await seat.release();
+  });
+
+  it('recovers when neither vector fits without requesting a whole log per fragment', async () => {
+    const w = world();
+    const join = async () => new Replica<number>({ room: await w.join({ link: { maxMessageBytes: 512 } }), clock: w.clock, syncMs: 500 });
+    const a = await join();
+    const b = await join();
+    const common = Array.from({ length: 10 }, () => signedNumber(Identity.generate(), 1));
+    deliver(a, [...common, signedNumber(Identity.generate(), 1)]);
+    deliver(b, [signedNumber(Identity.generate(), 1), ...common]);
+    const traffic = [a, b].map((r) => {
+      expect(r.room.fits({ v: REPLICA_PROTOCOL, t: 'vec', doc: 'main', vec: r.vector() }, 'rp')).toBe(false);
+      return collect<{ t: string }>(r.room, 'rp');
+    });
+    await w.run(7500);
+    expect([a.size, b.size]).toEqual([12, 12]);
+    expect(a.ordered()).toEqual(b.ordered());
+    // One small replay per interval and the initial join, not a burst of full-log responses.
+    for (const messages of traffic) expect(messages.length).toBeLessThanOrEqual(16);
+  });
+
+  it('can ask a peer with a fitting vector for a missing suffix when its own vector is too large', async () => {
+    const w = world();
+    const link = { maxMessageBytes: 512 };
+    const a = new Replica<number>({ room: await w.join({ link }), clock: w.clock });
+    const b = new Replica<number>({ room: await w.join({ link }), clock: w.clock });
+    const author = Identity.generate();
+    const first = signedNumber(author, 1);
+    deliver(a, [first, ...Array.from({ length: 10 }, () => signedNumber(Identity.generate(), 1))]);
+    deliver(b, [first, signedNumber(author, 2)]);
+    const received = collect<{ ops?: Op<number>[] }>(a.room, 'rp');
+    await w.run(2000);
+    expect(a.vector()[author.peerId]).toBe(2);
+    expect(a.ordered()).toEqual(b.ordered());
+    expect(received.flatMap((m) => m.ops ?? []).map((op) => op.n)).toEqual([2]);
+  });
+
+  it('cannot overwrite a replacement replica’s journal after destroy', async () => {
+    const w = world();
+    const seat = (await openSeat<ReplicaJournal<number>>({ app: 'test-game', room: 'ABCDEFGHJK', storage: new MemoryStorage(), locks: new MemoryLocks() }))!;
+    const room = await w.join({ identity: seat.identity });
+    const old = new Replica<number>({ room, seat, clock: w.clock });
+    old.push(1);
+    old.destroy();
+    const current = new Replica<number>({ room, seat, clock: w.clock });
+    expect(current.push(2)?.n).toBe(2);
+    expect(old.push(3)).toBeNull();
+    expect(seat.journal!.ops).toEqual(current.ops());
+  });
+
+  it('does not enqueue a stale save after a remote op listener replaces the replica', async () => {
+    const w = world();
+    const seat = (await openSeat<ReplicaJournal<number>>({ app: 'test-game', room: 'ABCDEFGHJK', storage: new MemoryStorage(), locks: new MemoryLocks() }))!;
+    const opts = { room: await w.join({ identity: seat.identity }), seat, clock: w.clock };
+    const old = new Replica<number>(opts);
+    const other = new Replica<number>({ room: await w.join(), clock: w.clock });
+    await w.run(2000);
+    old.on('op', () => {
+      old.destroy();
+      new Replica<number>(opts).push(2);
+    });
+    other.push(1);
+    await w.run(1000);
+    expect(seat.journal!.ops.map((o) => o.op)).toEqual([2, 1]);
+  });
+
+  it('flushes the committed op when destroyed inside its op listener', async () => {
+    const w = world();
+    const a = new Replica<number>({ room: await w.join(), clock: w.clock, batchMs: 5000 });
+    const b = new Replica<number>({ room: await w.join(), clock: w.clock });
+    await w.run(2000);
+    a.on('op', () => a.destroy());
+    a.push(1);
+    await w.run(500);
+    expect(b.ops()).toEqual(a.ops());
+  });
+
   it('keeps its sequence across a reload (no reused numbers)', async () => {
     const w = world();
     const storage = new MemoryStorage();
@@ -136,6 +247,27 @@ describe('replica', () => {
     expect(restored.push(1003)).toMatchObject({ n: 1003, l: 1003 });
   });
 
+  it('does not replace a journal for a different document or a damaged op list', async () => {
+    const w = world();
+    const seat = (await openSeat<ReplicaJournal<number>>({ app: 'test-game', room: 'ABCDEFGHJK', storage: new MemoryStorage(), locks: new MemoryLocks() }))!;
+    const room = await w.join({ identity: seat.identity });
+    const opts = { room, seat, clock: w.clock };
+    const original = new Replica<number>(opts);
+    original.push(1);
+    original.destroy();
+    const journal = seat.journal!;
+    for (const damaged of [{ ...journal, doc: 'other' }, { ...journal, ops: null }, { ...journal, ops: [null] }]) {
+      seat.save(damaged as ReplicaJournal<number>);
+      const restored = new Replica<number>(opts);
+      let errors = 0;
+      restored.on('storage-error', () => errors++);
+      expect(restored.push(2)).toBeNull();
+      expect(errors).toBe(1);
+      restored.destroy();
+      expect(seat.journal).toEqual(damaged);
+    }
+  });
+
   it('never overwrites own ops rejected during journal replay', async () => {
     const w = world();
     const seat = (await openSeat<ReplicaJournal<number>>({ app: 'test-game', room: 'ABCDEFGHJK', storage: new MemoryStorage(), locks: new MemoryLocks() }))!;
@@ -175,6 +307,45 @@ describe('replica', () => {
     expect(me.ops().map((o) => o.op.color)).toEqual(['red']);
     expect(seat.journal?.ops).toEqual(me.ops());
     expect(other.ops()).toEqual(me.ops());
+  });
+
+  it('keeps signed ops private across push, reads, both fold paths and local and remote listeners', async () => {
+    const w = world();
+    const a = new Replica<Paint>({ room: await w.join(), clock: w.clock });
+    const b = new Replica<Paint>({ room: await w.join(), clock: w.clock });
+    await w.run(2000);
+    const mutate = (x: Op<Paint>) => {
+      x.n = 99;
+      x.op.color = 'changed';
+    };
+    a.on('op', mutate);
+    b.on('op', mutate);
+    b.room.channel<{ ops?: Op<Paint>[] }>('rp').on(({ data }) => data.ops?.forEach(mutate));
+    const reducer = (n: number, x: Op<Paint>) => {
+      mutate(x);
+      return n + 1;
+    };
+    for (const cell of [1, 2]) {
+      const pushed = a.push({ cell, color: 'red' })!;
+      expect(pushed).toMatchObject({ n: cell, op: { color: 'red' } });
+      mutate(pushed);
+      mutate(a.ordered()[0]);
+      mutate(a.ops()[0]);
+      expect(a.fold(reducer, 0)).toBe(cell);
+      expect(a.ops()[cell - 1]).toMatchObject({ n: cell, op: { color: 'red' } });
+    }
+    await w.run(500);
+    expect(b.ops()).toEqual(a.ops());
+  });
+
+  it('uses a wire-safe timestamp even when a clock reports fractional milliseconds', async () => {
+    const w = world();
+    const a = new Replica<number>({ room: await w.join(), clock: w.clock });
+    const b = new Replica<number>({ room: await w.join(), clock: w.clock });
+    await w.run(2000.5);
+    expect(a.push(1)).not.toBeNull();
+    await w.run(1000);
+    expect(b.ops()).toEqual(a.ops());
   });
 
   it('refuses to stamp a local op beyond the accepted Lamport limit', async () => {
@@ -240,26 +411,40 @@ describe('replica', () => {
     expect(invalid).toEqual([4]);
   });
 
+  it('expires only inactive invalid authors, retaining blocks for accepted, pending and own ops', async () => {
+    const w = world();
+    const a = new Replica<number>({ room: await w.join(), clock: w.clock, validate: (op) => Number(op) > 0, maxOps: 4 });
+    const active = Identity.generate();
+    const pending = Identity.generate();
+    const invalid: string[] = [];
+    a.on('invalid', ({ author }) => invalid.push(author));
+    deliver(a, [signedNumber(active, 2, -1), signedNumber(active, 1), signedNumber(pending, 2), signedNumber(pending, 3, -1), signedNumber(a.room.identity, 1, -1)]);
+    const churn = Array.from({ length: 257 }, () => signedNumber(Identity.generate(), 1, -1));
+    deliver(a, churn);
+    expect(invalid).toHaveLength(260);
+    invalid.length = 0;
+    deliver(a, [churn[0], churn[256], signedNumber(active, 2), signedNumber(pending, 1), signedNumber(pending, 3)]);
+    expect(invalid).toEqual([churn[0].a]);
+    expect(a.vector()).toEqual({ [active.peerId]: 1, [pending.peerId]: 2 });
+    expect(a.push(1)).toBeNull();
+  });
+
   it('does not request the same gap on every duplicate and still fills it at capacity', async () => {
     const w = world();
     const a = new Replica<number>({ room: await w.join(), clock: w.clock, maxOps: 2 });
     const b = await w.join();
     await w.run(2000);
     const messages = collect<{ t: string }>(b, 'rp');
-    const signed = (id: Identity, n: number) => {
-      const body = { doc: 'main', a: id.peerId, n, l: n, at: 0, op: n };
-      return { ...body, sig: id.signValue(body) };
-    };
     const send = (...ops: Op<number>[]) => b.send(a.room.peerId, { v: REPLICA_PROTOCOL, t: 'ops', doc: 'main', ops }, { channel: 'rp' });
-    const tail = signed(b.identity, 2);
+    const tail = signedNumber(b.identity, 2);
     for (let i = 0; i < 5; i++) send(tail);
     await w.run(500);
     expect(a.hasGaps).toBe(true);
     expect(messages.filter((m) => m.t === 'vec')).toHaveLength(1);
-    send(signed(Identity.generate(), 2));
+    send(signedNumber(Identity.generate(), 2));
     await w.run(500);
     expect(a.push(3)).toBeNull();
-    send(signed(b.identity, 1));
+    send(signedNumber(b.identity, 1));
     await w.run(500);
     expect(a.ops().map((o) => o.op)).toEqual([1, 2]);
     expect(a.hasGaps).toBe(false);

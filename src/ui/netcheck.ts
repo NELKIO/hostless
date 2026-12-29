@@ -18,6 +18,12 @@ export class HostlessNetcheck extends HostlessElement {
   private running = false;
   private result: NetworkReport | null = null;
   private failure: string | null = null;
+  private readonly live = el('div', { class: 'stack', attrs: { 'aria-live': 'polite', 'data-report': '' } });
+  private readonly button = el('button', {
+    class: 'primary',
+    attrs: { type: 'button', 'data-action': 'check', 'data-focus': 'check' },
+    on: { click: () => this.run() },
+  });
 
   constructor() {
     super();
@@ -117,18 +123,17 @@ export class HostlessNetcheck extends HostlessElement {
   }
 
   protected render(): void {
-    const button = el('button', {
-      class: 'primary',
-      text: this.t(this.running ? 'checking' : 'check'),
-      attrs: { type: 'button', 'data-action': 'check', 'data-focus': 'check', disabled: this.running, 'aria-busy': this.running ? 'true' : null },
-      on: { click: () => this.run() },
-    });
-    const live = el(
-      'div',
-      { class: 'stack', attrs: { 'aria-live': 'polite', 'data-report': '' } },
-      this.failure ? el('p', { class: 'error', text: this.t('checkFailed', { error: this.failure }), attrs: { role: 'alert' } }) : null,
-      ...(this.result && !this.running ? this.reportView(this.result) : []),
-    );
-    this.mount(el('div', { class: 'card', attrs: { part: 'card' } }, el('div', { class: 'row' }, button), live));
+    if (!this.live.parentNode) {
+      this.mount(el('div', { class: 'card', attrs: { part: 'card' } }, el('div', { class: 'row' }, this.button), this.live));
+    }
+    this.button.textContent = this.t(this.running ? 'checking' : 'check');
+    this.button.disabled = this.running;
+    this.button.setAttribute('aria-busy', String(this.running));
+    if (this.failure !== null) {
+      const message = this.t('checkFailed', { error: this.failure || this.t('error') });
+      this.live.replaceChildren(el('p', { class: 'error', text: message, attrs: { role: 'alert' } }));
+    } else {
+      this.live.replaceChildren(...(this.result && !this.running ? this.reportView(this.result) : []));
+    }
   }
 }

@@ -3,7 +3,8 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ALPHABET, newSyncKey, parseHostHint, parseRoomCode, parseSyncKey } from '../../src/code.js';
 import type { NetworkReport } from '../../src/diag/check.js';
 import type { PeerInfo, Room, RoomEvents, RoomStatus } from '../../src/room/room.js';
-import type { DeviceSync, DeviceSyncEvents, SyncStatus } from '../../src/sync/device-sync.js';
+import { MemoryStorage } from '../../src/storage/kv.js';
+import { DeviceSync, type DeviceSyncEvents, type SyncStatus } from '../../src/sync/device-sync.js';
 import { Emitter } from '../../src/util/emitter.js';
 import {
   HostlessLink,
@@ -11,6 +12,7 @@ import {
   HostlessNetcheck,
   HostlessSync,
   defineHostlessElements,
+  resolveLang,
   type HostlessRoomDetail,
   type RoomLike,
   type SyncLike,
@@ -186,7 +188,36 @@ describe('defineHostlessElements', () => {
   });
 });
 
+describe('resolveLang', () => {
+  it('matches language tags, not unrelated languages beginning with ru or en', () => {
+    expect(resolveLang('RU-ru')).toBe('ru');
+    expect(resolveLang('rue')).toBe('en'); // Rusyn, not Russian
+  });
+});
+
 describe('<hostless-lobby>', () => {
+  it('retranslates existing validation and clipboard feedback when lang changes', async () => {
+    const lobby = mount<HostlessLobby>('hostless-lobby');
+    lobby.join('!');
+    lobby.lang = 'ru';
+    expect(must(lobby, '.error').textContent).toBe('Это не похоже на код комнаты.');
+    mockClipboard();
+    lobby.create();
+    must(lobby, '[data-action="copy"]').click();
+    await flush();
+    lobby.lang = 'en';
+    expect(must(lobby, '[data-notice]').textContent).toBe('Link copied.');
+  });
+
+  it('keeps the host pin when sharing a joined room, never for a different room', () => {
+    const lobby = mount<HostlessLobby>('hostless-lobby');
+    lobby.join('#room=ABCDEFGHJK&host=1234abcd');
+    lobby.room = new FakeRoom();
+    expect(parseHostHint(must<HTMLInputElement>(lobby, 'input').value)).toBe('1234abcd');
+    lobby.room = new FakeRoom('MNPQRSTUVW');
+    expect(parseHostHint(must<HTMLInputElement>(lobby, 'input').value)).toBeNull();
+  });
+
   it('create: dispatches hostless-room with a fresh 10-symbol code, role host and an invite link', async () => {
     const got = events();
     const lobby = mount<HostlessLobby>('hostless-lobby');
@@ -258,6 +289,20 @@ describe('<hostless-lobby>', () => {
     expect(got).toHaveLength(0);
     submit(lobby, 'join');
     expect(got[0]).toMatchObject({ code: 'MNPQRSTUVW', role: 'guest' });
+  });
+
+  it('retains the pre-filled host pin when creating a room then returning to Join', () => {
+    history.replaceState(null, '', '/play#room=ABCDEFGHJK&host=1234abcd');
+    const got = events();
+    const lobby = mount<HostlessLobby>('hostless-lobby');
+    must(lobby, '[data-mode="create"]').click();
+    must(lobby, '[data-action="create"]').click();
+    expect(parseHostHint(got[0].link)).toBeNull();
+    expect(parseHostHint(must<HTMLInputElement>(lobby, 'input').value)).toBeNull();
+    must(lobby, '[data-mode="join"]').click();
+    submit(lobby, 'join');
+    expect(got[1]).toMatchObject({ role: 'guest', code: 'ABCDEFGHJK' });
+    expect(parseHostHint(got[1].link)).toBe('1234abcd');
   });
 
   it('keeps the host of pre-filled and pasted invites only for the corresponding room', () => {
@@ -369,6 +414,30 @@ describe('<hostless-lobby>', () => {
 });
 
 describe('<hostless-link>', () => {
+  it('keeps the live status mounted when only ping changes', () => {
+    const link = mount<HostlessLink>('hostless-link');
+    const room = new FakeRoom();
+    link.room = room;
+    room.add(peer('peer'));
+    const live = must(link, '[role=status]');
+    const observer = new MutationObserver(() => {});
+    observer.observe(link.shadowRoot!, { childList: true });
+    room.update('peer', { rtt: 80 });
+    expect(observer.takeRecords().some(r => [...r.removedNodes].includes(live))).toBe(false);
+    observer.disconnect();
+    expect(text(link)).toContain('80 ms');
+  });
+
+  it('updates peer ids even when replacement peers have identical labels and routes', () => {
+    const link = mount<HostlessLink>('hostless-link');
+    for (const id of ['a', 'b']) {
+      const room = new FakeRoom();
+      room.add(peer(id, { meta: { name: 'Sam' } }));
+      link.room = room;
+      expect(must(link, '[data-peer]').dataset.peer).toBe(id);
+    }
+  });
+
   it('shows status, relay vs direct per peer, rtt and the paths tooltip', () => {
     const room = new FakeRoom();
     room.peers.set('a'.repeat(64), peer('a'.repeat(64), { route: 'direct', rtt: 18 }));
@@ -412,6 +481,168 @@ describe('<hostless-link>', () => {
 });
 
 describe('<hostless-sync>', () => {
+  it('does not repopulate the unlinked key from an old pre-filled form', () => {
+    const key = newSyncKey();
+    history.replaceState(null, '', `/play#sync=${key}`);
+    const panel = mount<HostlessSync>('hostless-sync');
+    const sync = new FakeSync();
+    sync.key = key;
+    panel.sync = sync;
+    panel.unlink();
+    expect(q(panel, 'input')).toBeNull();
+    must(panel, '[data-action="enter-key"]').click();
+    expect(must<HTMLInputElement>(panel, 'input').value).toBe('');
+  });
+
+  it('clears entered keys when cancelled or switched to a different sync instance', () => {
+    const panel = mount<HostlessSync>('hostless-sync');
+    panel.sync = new FakeSync();
+    must(panel, '[data-action="enter-key"]').click();
+    setInput(must(panel, 'input'), newSyncKey());
+    must(panel, '[data-action="cancel-key"]').click();
+    must(panel, '[data-action="enter-key"]').click();
+    expect(must<HTMLInputElement>(panel, 'input').value).toBe('');
+    setInput(must(panel, 'input'), newSyncKey());
+    panel.sync = new FakeSync();
+    expect(q(panel, 'input')).toBeNull();
+    must(panel, '[data-action="enter-key"]').click();
+    expect(must<HTMLInputElement>(panel, 'input').value).toBe('');
+  });
+
+  it('does not show a previous key’s copy confirmation on a new account', async () => {
+    mockClipboard();
+    const panel = mount<HostlessSync>('hostless-sync');
+    const sync = new FakeSync();
+    panel.sync = sync;
+    await panel.linkNew();
+    must(panel, '[data-action="copy"]').click();
+    await flush();
+    expect(must(panel, '[data-notice]').textContent).toBe('Link copied.');
+    await sync.link(newSyncKey());
+    expect(must(panel, '[data-notice]').textContent).toBe('');
+  });
+
+  function sharedDevices() {
+    const storage = new MemoryStorage();
+    const device = () => new DeviceSync({
+      app: 'game', keyStorage: storage, document: null, relays: [],
+      store: { read: () => 0, write: () => {} }, merge: (local) => local,
+    });
+    const panel = mount<HostlessSync>('hostless-sync');
+    const sync = device();
+    panel.sync = sync;
+    return { storage, sync, other: device(), panel };
+  }
+
+  it.each(['link-new', 'enter-key'])('does not overwrite a key linked in another tab from stale %s controls', async (action) => {
+    const { panel, other } = sharedDevices();
+    if (action === 'enter-key') {
+      must(panel, '[data-action="enter-key"]').click();
+      setInput(must(panel, 'input'), newSyncKey());
+    }
+    const key = newSyncKey();
+    await other.link(key);
+    if (action === 'enter-key') submit(panel, 'key');
+    else must(panel, '[data-action="link-new"]').click();
+    await flush();
+    expect(other.key).toBe(key);
+    expect(must(panel, '[data-key]').dataset.key).toBe(key);
+  });
+
+  it('rechecks the stored key after a transient read failure while rendering the unlinked form', async () => {
+    const { panel, storage, other } = sharedDevices();
+    const key = newSyncKey();
+    await other.link(key);
+    vi.spyOn(storage, 'getItem').mockImplementationOnce(() => { throw new Error('unavailable'); });
+    must(panel, '[data-action="link-new"]').click();
+    await flush();
+    expect(other.key).toBe(key);
+    expect(must(panel, '[data-key]').dataset.key).toBe(key);
+  });
+
+  it('finishes retrying the original unlink without removing the replacement account', async () => {
+    const { panel, storage, sync, other } = sharedDevices();
+    await panel.linkNew();
+    storage.failWrites = true;
+    panel.unlink();
+    expect(sync.key).toBeNull();
+    storage.failWrites = false;
+    const key = newSyncKey();
+    await other.link(key);
+    storage.failReads = true;
+    must(panel, '[data-action="retry-unlink"]').click();
+    storage.failReads = false;
+    expect(other.key).toBe(key);
+    must(panel, '[data-action="retry-unlink"]').click();
+    expect(other.key).toBe(key);
+    expect(sync.key).toBe(key);
+    expect(must(panel, '[data-key]').dataset.key).toBe(key);
+    expect(q(panel, '[data-action="retry-unlink"]')).toBeNull();
+  });
+
+  it('does not unlink a different account after the key changes in another tab', async () => {
+    const panel = mount<HostlessSync>('hostless-sync');
+    const sync = new FakeSync();
+    panel.sync = sync;
+    await panel.linkNew();
+    must(panel, '[data-action="unlink"]').click();
+    sync.key = newSyncKey(); // storage can change without a status event
+    must(panel, '[data-action="confirm-unlink"]').click();
+    expect(sync.unlink).not.toHaveBeenCalled();
+    expect(q(panel, '[data-confirm]')).toBeNull();
+    expect(must(panel, '[data-key]').dataset.key).toBe(sync.key);
+  });
+
+  it('a delayed link result cannot disable or overwrite a replacement sync panel', async () => {
+    const panel = mount<HostlessSync>('hostless-sync');
+    const old = new FakeSync();
+    panel.sync = old;
+    let finish!: () => void;
+    old.link = () => new Promise(resolve => { finish = () => resolve({ ok: false, reason: 'storage' }); });
+    const pending = panel.linkNew();
+    panel.sync = new FakeSync();
+    expect(must<HTMLButtonElement>(panel, '[data-action="link-new"]').disabled).toBe(false);
+    finish();
+    await pending;
+    expect(q(panel, '[role="alert"]')).toBeNull();
+  });
+
+  it('retranslates validation and provides a selectable link on clipboard failure', async () => {
+    const panel = mount<HostlessSync>('hostless-sync');
+    const sync = new FakeSync();
+    panel.sync = sync;
+    await panel.linkWith('!');
+    panel.lang = 'ru';
+    expect(must(panel, '.error').textContent).toBe('Неверный ключ.');
+    await panel.linkNew();
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: () => false });
+    try {
+      must(panel, '[data-action="copy"]').click();
+      await flush();
+      panel.lang = 'en';
+      expect(must(panel, '[data-notice]').textContent).toContain('Select the link');
+      const field = must<HTMLInputElement>(panel, 'input[readonly]');
+      expect(field.value).toBe(`${location.origin}/#sync=${sync.key}`);
+    } finally {
+      Reflect.deleteProperty(document, 'execCommand');
+    }
+  });
+
+  it('does not retry a failed unlink after a replacement key becomes visible', async () => {
+    const sync = new FakeSync();
+    const panel = mount<HostlessSync>('hostless-sync');
+    panel.sync = sync;
+    await panel.linkNew();
+    sync.unlink.mockImplementationOnce(() => false);
+    panel.unlink();
+    const key = newSyncKey();
+    sync.key = key;
+    must(panel, '[data-action="retry-unlink"]').click();
+    expect(sync.unlink).toHaveBeenCalledTimes(1);
+    expect(must(panel, '[data-key]').dataset.key).toBe(key);
+  });
+
   it('offers an explicit retry when unlink could not remove the saved key', async () => {
     const sync = new FakeSync();
     const panel = mount<HostlessSync>('hostless-sync');
@@ -537,6 +768,21 @@ describe('<hostless-netcheck>', () => {
     expect(must(el, '[data-nat]').textContent).toBe('cone');
     expect(must(el, '[data-verdict]').getAttribute('data-verdict')).toBe('ok');
     expect(must(el, '[data-action="check"]').textContent).toBe('Check connection');
+  });
+
+  it('keeps the report live region in place across an asynchronous check', async () => {
+    const el = mount<HostlessNetcheck>('hostless-netcheck');
+    el.check = async () => report;
+    const live = must(el, '[data-report]');
+    await el.run();
+    expect(must(el, '[data-report]')).toBe(live);
+  });
+
+  it('displays the failure even when a check rejects with an empty message', async () => {
+    const el = mount<HostlessNetcheck>('hostless-netcheck');
+    el.check = async () => { throw new Error(); };
+    expect(await el.run()).toBeNull();
+    expect(must(el, '[role="alert"]').textContent).toMatch(/Check failed/);
   });
 
   it('shows a failed recheck instead of the previous report', async () => {

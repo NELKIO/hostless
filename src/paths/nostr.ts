@@ -24,7 +24,7 @@ import { fromB64, toB64 } from '../util/bytes.js';
 import { netlog } from '../util/log.js';
 import type { Clock } from '../util/timers.js';
 import { generateSecret } from '../crypto/schnorr.js';
-import { signEvent, type NostrEvent } from '../nostr/event.js';
+import { eventId, isEventShape, signEvent } from '../nostr/event.js';
 import { defaultWsFactory, WS_OPEN, type WsFactory, type WsLike } from '../nostr/socket.js';
 import { subTopic } from '../room/secrets.js';
 import type { PeerId } from '../identity.js';
@@ -36,11 +36,11 @@ export const EPHEMERAL_KIND = 25050;
 export interface NostrPathOptions {
   relays?: readonly string[];
   name?: string;
-  /** publish each frame on this many relays (taken in turn); subscriptions are on all */
+  /** Relays per addressed frame (default 2); room broadcasts use twice this many, in rotation. */
   fanout?: number;
-  /** raw frame bytes (content is base64 of it) */
+  /** outbound raw frame bytes (content is base64 of it) */
   maxFrame?: number;
-  /** an EVENT not confirmed (OK) within this long means the socket froze */
+  /** how long to wait for relay activity while EVENTs await OK */
   okTimeoutMs?: number;
   /** socket opening deadline; no relay up this long after the start → error event */
   connectTimeoutMs?: number;
@@ -70,11 +70,12 @@ interface Conn {
   everUp: boolean;
   limited: number[];
   timer: unknown;
+  deadline: unknown;
   tx: number;
   rx: number;
   txOk: number;
   lastRxAt: number;
-  lastOkAt: number;
+  waitingSince: number;
   silent: number;
   lastHop: number;
   hopFails: number;
@@ -85,6 +86,8 @@ interface Conn {
   sent: number;
 }
 
+// Room caps outbound frames at 16 KiB, independently of our local send limit.
+const MAX_INBOUND_FRAME = 16_384;
 const REFUSED = /^(blocked|banned|restricted|pow|auth-required|invalid|error)/i;
 
 export class NostrPath implements Path {
@@ -94,6 +97,7 @@ export class NostrPath implements Path {
   readonly maxFrame: number;
   readonly events = new Emitter<PathEvents>();
   private conns: Conn[] = [];
+  private standby: Conn[];
   private secret = generateSecret();
   private room: Route;
   private myTopic: string;
@@ -105,6 +109,7 @@ export class NostrPath implements Path {
   private wasUp = false;
   private watch: unknown;
   private failTimer: unknown;
+  private promoteTimer: unknown;
   private ws: WsFactory;
   private clock: Clock;
   private okTimeoutMs: number;
@@ -121,7 +126,7 @@ export class NostrPath implements Path {
     this.clock = ctx.clock;
     this.okTimeoutMs = o.okTimeoutMs ?? 1500;
     this.connectTimeoutMs = o.connectTimeoutMs ?? 12_000;
-    this.fanout = Math.max(1, Math.floor(o.fanout ?? 2));
+    this.fanout = Math.max(1, Math.floor(o.fanout ?? 2) || 1);
     this.room = { topic: subTopic(ctx.secrets.topic, 'nostr-room'), mask: 0, turn: 0 };
     this.myTopic = this.routeOf(ctx.self).topic;
     const relays = [...new Set(o.relays ?? DEFAULT_NOSTR_RELAYS)];
@@ -138,11 +143,12 @@ export class NostrPath implements Path {
       everUp: false,
       limited: [],
       timer: null,
+      deadline: null,
       tx: 0,
       rx: 0,
       txOk: 0,
       lastRxAt: 0,
-      lastOkAt: 0,
+      waitingSince: 0,
       silent: 0,
       lastHop: 0,
       hopFails: 0,
@@ -152,10 +158,18 @@ export class NostrPath implements Path {
       freezes: 0,
       sent: 0,
     }));
-    const active = Math.max(1, o.maxRelays ?? 8);
-    for (const conn of this.conns.slice(0, active)) this.startConn(conn);
-    // standby relays join when fewer than two are up after a while
-    this.clock.setTimeout(() => this.promote(Math.min(2, active)), 6000);
+    const active = Math.max(1, Math.floor(o.maxRelays ?? 8) || 1);
+    this.standby = this.conns.slice(active);
+    const initial = this.conns.slice(0, active);
+    for (const conn of initial) this.startConn(conn);
+    this.promoteTimer = this.clock.setTimeout(() => {
+      const up = this.conns.filter((c) => c.up).length;
+      let missing = Math.min(this.standby.length, Math.min(2, active) - up);
+      for (const conn of initial) {
+        if (missing <= 0) break;
+        if (conn.started && !conn.up && !conn.dead && this.promote(conn)) missing--;
+      }
+    }, 6000);
     this.failTimer = this.clock.setTimeout(() => {
       this.failTimer = null;
       if (!this.closed && !this.conns.some((c) => c.everUp)) this.events.emit('error', 'unreachable', 'no Nostr relay is reachable');
@@ -168,6 +182,7 @@ export class NostrPath implements Path {
     if (!route) {
       route = { topic: subTopic(this.ctx.secrets.topic, `nostr-peer:${peer}`), mask: 0, turn: 0 };
       this.peers.set(peer, route);
+      if (this.peers.size > Math.max(256, this.ctx.maxPeers)) this.peers.delete(this.peers.keys().next().value!);
     }
     return route;
   }
@@ -207,45 +222,40 @@ export class NostrPath implements Path {
     this.connect(conn);
   }
 
-  /** start standby relays until `want` relays are up or connecting healthily */
-  private promote(want: number): void {
-    if (this.closed) return;
-    const healthy = this.conns.filter((c) => c.started && !c.dead && (c.up || c.fails < 2)).length;
-    let missing = want - this.conns.filter((c) => c.up && !c.dead).length;
-    if (healthy >= this.conns.filter((c) => c.started).length && missing <= 0) return;
-    for (const c of this.conns) {
-      if (missing <= 0) break;
-      if (c.started) continue;
-      this.startConn(c);
-      missing--;
+  /** Transfer one relay slot. Displaced dials can recover after other standbys have had a turn. */
+  private promote(conn: Conn): boolean {
+    if (this.closed) return false;
+    const standby = this.standby.shift();
+    if (!standby) return false;
+    if (!conn.dead) {
+      conn.started = false;
+      conn.fails = 0;
+      this.stopSockets(conn);
+      this.standby.push(conn);
     }
+    this.startConn(standby);
+    return true;
   }
 
   private connect(conn: Conn, hop = false): void {
-    if (this.closed || conn.dead || conn.next) return;
+    if (this.closed || !conn.started || conn.dead || conn.next) return;
     if (!hop && conn.ws) return;
     if (hop && this.clock.now() < conn.hopAfter) return;
     let ws: WsLike;
     try {
       ws = this.ws(conn.url);
     } catch {
-      if (!hop) this.retry(conn);
+      if (hop && conn.ws) this.abort(conn.ws);
+      else this.retry(conn);
       return;
     }
     if (hop) conn.next = ws;
     else conn.ws = ws;
     const current = () => conn.ws === ws || conn.next === ws;
-    const abort = () => {
-      if (!current()) return;
-      try {
-        ws.close();
-      } catch {
-        /* ignore */
-      }
-      // Don't wait for a close event that may never arrive. A later one is ignored by identity.
-      ws.onclose?.({});
-    };
-    const deadline = this.clock.setTimeout(abort, hop ? this.okTimeoutMs * 3 : this.connectTimeoutMs);
+    const deadline = this.clock.setTimeout(() => {
+      if (current()) this.abort(ws);
+    }, hop ? this.okTimeoutMs * 3 : this.connectTimeoutMs);
+    conn.deadline = deadline;
     ws.onopen = () => {
       this.clock.clearTimeout(deadline);
       if (!current() || this.closed) return;
@@ -254,7 +264,7 @@ export class NostrPath implements Path {
       try {
         ws.send(req);
       } catch {
-        abort();
+        this.abort(ws);
         return;
       }
       if (conn.timer !== null) this.clock.clearTimeout(conn.timer);
@@ -270,7 +280,7 @@ export class NostrPath implements Path {
       conn.tx = req.length;
       conn.rx = 0;
       conn.txOk = 0;
-      conn.lastRxAt = conn.lastOkAt = this.clock.now();
+      conn.lastRxAt = conn.waitingSince = this.clock.now();
       // events still unconfirmed on the previous socket go out again here (copies are dropped by id).
       // Only the newest ones that fit in half of the byte budget this relay allows a socket: carrying
       // more would freeze the fresh socket at once, and the link layer re-sends older data anyway.
@@ -285,22 +295,19 @@ export class NostrPath implements Path {
       }
       conn.unconfirmed.clear();
       const now = this.clock.now();
-      for (const [id, u] of carry) {
+      for (const [id, u] of carry) conn.unconfirmed.set(id, { at: now, text: u.text });
+      if (hopping) {
+        netlog('nostr-hop', { relay: conn.url, carried: carry.length });
+        this.closeSocket(old);
+      }
+      for (const [, u] of carry) {
         try {
           ws.send(u.text);
         } catch {
-          break;
+          this.abort(ws);
+          return;
         }
         conn.tx += u.text.length;
-        conn.unconfirmed.set(id, { at: now, text: u.text });
-      }
-      if (hopping) {
-        netlog('nostr-hop', { relay: conn.url, carried: carry.length });
-        try {
-          old?.close();
-        } catch {
-          /* ignore */
-        }
       }
       conn.up = true;
       conn.everUp = true;
@@ -325,7 +332,7 @@ export class NostrPath implements Path {
           break;
         case 'OK': {
           const u = conn.unconfirmed.get(String(m[1]));
-          conn.lastOkAt = this.clock.now();
+          conn.waitingSince = this.clock.now();
           if (u) {
             conn.txOk += u.text.length;
             conn.silent = 0;
@@ -362,17 +369,13 @@ export class NostrPath implements Path {
         else if (conn.unconfirmed.size && conn.up) {
           conn.up = false;
           this.changed();
-          if (conn.timer) this.clock.clearTimeout(conn.timer);
+          if (conn.timer !== null) this.clock.clearTimeout(conn.timer);
           conn.timer = this.clock.setTimeout(
             () => {
               conn.timer = null;
               const old = conn.ws;
               conn.ws = null;
-              try {
-                old?.close();
-              } catch {
-                /* ignore */
-              }
+              this.closeSocket(old);
               this.connect(conn);
             },
             Math.max(0, conn.hopAfter - this.clock.now()),
@@ -391,13 +394,24 @@ export class NostrPath implements Path {
     };
   }
 
-  private retry(conn: Conn): void {
-    if (this.closed || conn.dead) return;
-    if (conn.fails === 2) {
-      const standby = this.conns.find((c) => !c.started);
-      if (standby) this.startConn(standby);
+  private closeSocket(ws: WsLike | null): void {
+    try {
+      ws?.close();
+    } catch {
+      /* already closed */
     }
-    if (conn.timer) this.clock.clearTimeout(conn.timer);
+  }
+
+  private abort(ws: WsLike): void {
+    this.closeSocket(ws);
+    // Don't wait for a close event that may never arrive. A later one is ignored by identity.
+    ws.onclose?.({});
+  }
+
+  private retry(conn: Conn): void {
+    if (this.closed || !conn.started || conn.dead) return;
+    if (conn.fails === 2 && this.promote(conn)) return;
+    if (conn.timer !== null) this.clock.clearTimeout(conn.timer);
     conn.timer = this.clock.setTimeout(() => {
       conn.timer = null;
       this.connect(conn);
@@ -409,12 +423,12 @@ export class NostrPath implements Path {
     const now = this.clock.now();
     for (const conn of this.conns) {
       if (!conn.up || !conn.ws || conn.next) continue;
-      let oldest = Infinity;
-      for (const u of conn.unconfirmed.values()) oldest = Math.min(oldest, u.at);
-      if (now - oldest < this.okTimeoutMs) continue;
-      // frozen: nothing came back since that event went out, or other things arrive but no OK at all
-      const noRx = conn.lastRxAt <= oldest;
-      const noOk = conn.lastOkAt <= oldest && now - oldest >= this.okTimeoutMs * 2 && conn.unconfirmed.size >= 2;
+      // Replay eviction must not reset the deadline for a socket that stopped answering.
+      const waiting = now - conn.waitingSince;
+      if (!conn.unconfirmed.size || waiting < this.okTimeoutMs) continue;
+      // Frozen: no traffic for one timeout, or other traffic but no OK for two.
+      const noRx = now - conn.lastRxAt >= this.okTimeoutMs;
+      const noOk = waiting >= this.okTimeoutMs * 2 && conn.unconfirmed.size >= 2;
       if (!noRx && !noOk) {
         // a slow relay, or one that skipped an OK: forget events left unconfirmed for long
         for (const [id, u] of conn.unconfirmed) if (now - u.at > this.okTimeoutMs * 3) conn.unconfirmed.delete(id);
@@ -444,24 +458,26 @@ export class NostrPath implements Path {
     return !!conn.next;
   }
 
+  private stopSockets(conn: Conn): void {
+    if (conn.timer !== null) this.clock.clearTimeout(conn.timer);
+    if (conn.deadline !== null) this.clock.clearTimeout(conn.deadline);
+    conn.timer = conn.deadline = null;
+    const { ws, next } = conn;
+    conn.ws = conn.next = null;
+    this.closeSocket(ws);
+    this.closeSocket(next);
+  }
+
   private drop(conn: Conn, reason: string): void {
     if (conn.dead) return;
     conn.dead = true;
     conn.deadReason = reason;
     conn.up = false;
     netlog('nostr-drop', { relay: conn.url, reason });
-    for (const ws of [conn.ws, conn.next]) {
-      try {
-        ws?.close();
-      } catch {
-        /* ignore */
-      }
-    }
-    conn.ws = conn.next = null;
+    this.stopSockets(conn);
     conn.unconfirmed.clear();
     this.events.emit('error', 'relay-dropped', `${conn.url}: ${reason}`);
-    const standby = this.conns.find((c) => !c.started);
-    if (standby) this.startConn(standby);
+    this.promote(conn);
     this.changed();
   }
 
@@ -475,34 +491,36 @@ export class NostrPath implements Path {
     } else this.events.emit('down');
   }
 
-  private onEvent(raw: unknown): void {
-    const e = raw as Partial<NostrEvent> | null;
-    if (!e || typeof e.id !== 'string' || typeof e.content !== 'string' || e.kind !== EPHEMERAL_KIND || !Array.isArray(e.tags)) return;
-    if (e.content.length > Math.ceil(this.maxFrame / 3) * 4 + 4) return;
-    if (!e.tags.some((t) => Array.isArray(t) && t[0] === 't' && (t[1] === this.myTopic || t[1] === this.room.topic))) return;
-    if (!this.seen.add(e.id)) return;
+  private onEvent(e: unknown): void {
+    if (!isEventShape(e) || e.kind !== EPHEMERAL_KIND || this.seen.has(e.id)) return;
+    if (e.content.length > Math.ceil(MAX_INBOUND_FRAME / 3) * 4) return;
+    if (!e.tags.some((t) => t[0] === 't' && (t[1] === this.myTopic || t[1] === this.room.topic))) return;
+    // The room authenticates the frame. Check the wrapper id before deduplicating across relays
+    // so a corrupt copy cannot suppress the intact one.
+    if (eventId(e) !== e.id) return;
     const frame = fromB64(e.content);
-    if (frame) this.events.emit('frame', frame, null);
+    if (!frame || frame.length > MAX_INBOUND_FRAME) return;
+    this.seen.add(e.id);
+    this.events.emit('frame', frame, null);
   }
 
   private write(conn: Conn, text: string, id: string): void {
     if (!conn.ws) return;
     const now = this.clock.now();
     conn.sent++;
-    if (conn.next || this.maybeHop(conn, text.length)) {
-      // a fresh socket is on its way: the event goes out on it
-      conn.unconfirmed.set(id, { at: now + this.okTimeoutMs, text });
-      if (conn.unconfirmed.size > 200) conn.unconfirmed.delete(conn.unconfirmed.keys().next().value as string);
-      return;
-    }
-    try {
-      conn.ws.send(text);
-    } catch {
-      return;
-    }
-    conn.tx += text.length;
+    const hopping = conn.next || this.maybeHop(conn, text.length);
+    // Queue before writing: an exception or failed hop must preserve the frame for reconnect.
+    if (!conn.unconfirmed.size) conn.waitingSince = now;
     conn.unconfirmed.set(id, { at: now, text });
     if (conn.unconfirmed.size > 200) conn.unconfirmed.delete(conn.unconfirmed.keys().next().value as string);
+    if (hopping || !conn.ws) return;
+    const ws = conn.ws;
+    try {
+      ws.send(text);
+      conn.tx += text.length;
+    } catch {
+      this.abort(ws);
+    }
   }
 
   private recipients(route: Route): Conn[] {
@@ -547,21 +565,24 @@ export class NostrPath implements Path {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    if (this.failTimer) this.clock.clearTimeout(this.failTimer);
+    this.clock.clearTimeout(this.promoteTimer);
+    if (this.failTimer !== null) this.clock.clearTimeout(this.failTimer);
     this.clock.clearInterval(this.watch);
     for (const c of this.conns) {
-      if (c.timer) this.clock.clearTimeout(c.timer);
+      if (c.timer !== null) this.clock.clearTimeout(c.timer);
+      if (c.deadline !== null) this.clock.clearTimeout(c.deadline);
       c.timer = null;
       const { ws, next } = c;
       c.ws = c.next = null;
       c.up = false;
       try {
         if (ws && ws.readyState === WS_OPEN) ws.send(JSON.stringify(['CLOSE', this.sub]));
-        ws?.close();
-        next?.close();
       } catch {
-        /* ignore */
+        /* still close both sockets */
       }
+      this.closeSocket(ws);
+      this.closeSocket(next);
+      c.unconfirmed.clear();
     }
     this.pending = [];
     this.events.emit('down');

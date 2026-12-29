@@ -194,6 +194,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   private staleAnswered = new BoundedSet<string>(256);
   private discarded = new BoundedSet<string>(256);
   private starting = false;
+  private notifyingMoves = false;
   private destroyed = false;
   private restoreTimer: unknown;
   private publication?: Promise<void>;
@@ -253,7 +254,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   }
 
   get history(): Entry[] {
-    return this.match ? [...this.match.history] : [];
+    return this.match ? cloneJson(this.match.history) : [];
   }
 
   get turn(): number | null {
@@ -333,9 +334,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
     }
     m.history.push(entry);
     m.state = next;
-    this.events.emit('move', { index, seat: m.mySeat, move, mine: true });
-    this.broadcastState();
-    this.afterProgress();
+    this.afterProgress(index, () => this.broadcastState());
     return true;
   }
 
@@ -400,26 +399,29 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   }
 
   private restore(j: TurnJournal): void {
-    if (!isRecord(j) || j.v !== 1 || j.code !== this.room.code || j.role !== (this.isHost ? 'host' : 'guest')) return;
+    if (!isRecord(j) || j.v !== 1 || j.code !== this.room.code || j.role !== (this.isHost ? 'host' : 'guest')) {
+      throw new Error('hostless: invalid or incompatible match journal');
+    }
     this.rev = Number.isSafeInteger(j.rev) ? j.rev : 0;
     this.lineup = (j.lineup ?? null) as L | null;
     this.settledFlag = j.settled === true;
     this.stopped = j.stopped ?? null;
     if (j.match) {
       const live = this.verifyHeader(j.match);
-      if (!live || !Array.isArray(j.match.history)) throw new Error('hostless: invalid or incompatible match journal');
-      const applied = this.applyEntries(live, 0, j.match.history, false);
+      if (!live || (live.mySeat === 0) !== this.isHost || !Array.isArray(j.match.history)) throw new Error('hostless: invalid or incompatible match journal');
+      const applied = this.applyEntries(live, 0, j.match.history);
       if (applied !== j.match.history.length) {
         throw new Error(`hostless: invalid match journal at move ${applied}`);
       }
       this.match = live;
-      this.starting = j.confirmed === false && live.history.length === 0 && !this.stopped && !this.engine.result(live.state);
+      this.starting = j.confirmed === false && live.history.length === 0 && !this.stopped;
     }
   }
 
   // ---------------------------------------------------------------- protocol
 
   private send(peer: PeerId, msg: Msg): void {
+    if (this.destroyed) return;
     // A late joiner can need a suffix larger than one link message. Its head asks for the rest.
     if (msg.t === 'state') {
       while (msg.moves.length > 1 && !this.room.fits(msg, this.channelName)) {
@@ -515,6 +517,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       return;
     }
     this.touch(peer);
+    if (this.destroyed || this.stopped) return;
     switch (msg.t) {
       case 'ready':
         return this.onReady(peer, msg);
@@ -535,7 +538,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
 
   private onReset(peer: PeerId, msg: Extract<Msg, { t: 'reset' }>): void {
     const m = this.match;
-    if (!m || msg.id !== m.id || peer !== m.seats[0] || m.history.length > 0) return;
+    if (!m || !this.starting || msg.id !== m.id || peer !== m.seats[0] || m.history.length > 0) return;
     this.discarded.add(m.id);
     this.known.clear();
     this.match = null;
@@ -552,7 +555,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       if (seat < 0 || !Number.isSafeInteger(msg.rev)) return;
       const prev = this.lobbyOf.get(peer);
       const newer = !prev || msg.rev > prev.rev;
-      if (this.isHost && newer && m.history.length === 0 && stableJson(msg.lineup) !== stableJson(m.lineups[seat])) {
+      if (this.isHost && this.starting && newer && m.history.length === 0 && stableJson(msg.lineup) !== stableJson(m.lineups[seat])) {
         // the lineup changed before the first move: replace the match (never answer a mismatch
         // with the same mismatch, or both sides loop)
         if (msg.lineup !== null && this.engine.validateLineup && !this.engine.validateLineup(msg.lineup)) return;
@@ -615,7 +618,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
     if (!this.match && this.hostPin && !this.isHost && !peer.startsWith(this.hostPin)) return;
     const reason: StopReason = (['left', 'quit', 'timeout', 'version'] as const).includes(msg.reason) ? msg.reason : 'left';
     if (this.match) {
-      if (msg.id !== this.match.id && msg.id !== null) return;
+      if (msg.id !== this.match.id && (msg.id !== null || !this.starting)) return;
       if (!this.match.seats.includes(peer)) return;
       // during a match a peer that merely left pauses it; quit and version end it
       if ((reason === 'left' || reason === 'timeout') && !this.starting) return;
@@ -634,7 +637,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   // ---------------------------------------------------------------- match
 
   private tryStart(): void {
-    if (!this.isHost || this.match || this.stopped || this.lineup === null) return;
+    if (this.destroyed || !this.isHost || this.match || this.stopped || this.lineup === null) return;
     const ready = this.room
       .getPeers()
       .filter((p) => this.lobbyOf.get(p.id)?.lineup != null)
@@ -695,7 +698,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
    * Append verified entries starting at `base`. Entries already known must be identical.
    * Returns the history length reached, or -1 on a conflict (a forked history).
    */
-  private applyEntries(m: Live<S>, base: number, entries: Entry[], emit: boolean): number {
+  private applyEntries(m: Live<S>, base: number, entries: Entry[]): number {
     for (let k = 0; k < entries.length; k++) {
       const i = base + k;
       const e = entries[k];
@@ -713,7 +716,6 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       if (next === null) return i;
       m.history.push({ s: e.s, m: e.m, sig: e.sig });
       m.state = next;
-      if (emit) this.events.emit('move', { index: i, seat, move: e.m, mine: seat === m.mySeat });
     }
     return m.history.length;
   }
@@ -759,15 +761,17 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       if (!archived) this.send(peer, { v: TURN_PROTOCOL, t: 'want', id: m.id, from: m.history.length });
       if (!fresh) return false;
     }
-    if (archived) {
-      // an archive may only finish a match, never move it to a non-final position
-      const probe: Live<S> = { ...m, history: [...m.history] };
-      const reached = this.applyEntries(probe, msg.base, msg.moves, false);
-      if (reached !== msg.len || msg.len !== msg.base + msg.moves.length || !this.engine.result(probe.state)) return false;
-      this.known.set(peer, reached);
-    }
     const before = m.history.length;
-    const reached = msg.base <= m.history.length ? this.applyEntries(m, msg.base, msg.moves, !fresh && !this.starting) : m.history.length;
+    // An archive must finish the match. Verify it in isolation and install the entire
+    // suffix before callbacks can act on a turn that has already been played.
+    const target = archived ? { ...m, history: [...m.history] } : m;
+    const reached = msg.base <= before ? this.applyEntries(target, msg.base, msg.moves) : before;
+    const sentLen = msg.base + msg.moves.length;
+    if (archived) {
+      if (reached !== msg.len || msg.len !== sentLen || !this.engine.result(target.state)) return false;
+      m.history = target.history;
+      m.state = target.state;
+    }
     if (reached < 0) {
       netlog('turn-conflict', { peer, matchId: m.id });
       this.events.emit('incompatible', { peer, reason: 'conflicting history' });
@@ -779,36 +783,54 @@ export class TurnMatch<S, M = unknown, L = unknown> {
       for (const p of m.seats) if (p !== this.room.peerId) this.status.set(p, this.room.getPeer(p) ? 'online' : 'waiting');
       this.starting = true;
     }
-    const sentLen = msg.base + msg.moves.length;
-    if (!archived && reached >= sentLen) this.known.set(peer, Math.max(this.known.get(peer) ?? -1, sentLen));
+    if (reached >= sentLen) this.known.set(peer, Math.max(this.known.get(peer) ?? -1, sentLen));
     if (m.history.length !== before || fresh) {
       this.persist();
-      // tell everyone what we hold now (acknowledgement + relay to seats that may lack it)
-      this.broadcastState();
-      if (fresh) this.head();
-      this.afterProgress();
-    } else if (!archived && m.history.length > sentLen) {
-      this.send(peer, this.stateMsg(sentLen));
+      this.afterProgress(before, () => {
+        this.broadcastState();
+        if (!archived) this.head(fresh ? undefined : peer);
+      });
+    } else {
+      if (!archived && m.history.length > sentLen) this.send(peer, this.stateMsg(sentLen));
+      if (!archived) this.head(peer);
+      if (this.starting && this.everyoneHasIt) this.afterProgress();
+      else this.emit();
     }
-    if (!archived && !fresh) this.head(peer);
-    this.emit();
     return true;
   }
 
   /** called after the history grew or acknowledgements arrived */
-  private afterProgress(): void {
+  private afterProgress(from?: number, publish?: () => void): void {
     const m = this.match;
     if (!m || this.destroyed || this.stopped) return;
-    // A lineup can still change while the initial header is in flight. Nobody may
-    // make the first move until every seat has acknowledged this exact match id.
-    if (this.starting && (m.history.length || this.everyoneHasIt)) {
-      this.starting = false;
-      this.persist();
-      const initial = m.history.slice();
-      this.events.emit('start', { matchId: m.id, seats: [...m.seats], mySeat: m.mySeat });
-      initial.forEach((e, i) => this.events.emit('move', { index: i, seat: e.s, move: e.m, mine: e.s === m.mySeat }));
+    // A synchronous path can deliver a head or another move during publication.
+    // Still relay nested moves, but let the outer call notify them in index order.
+    if (this.notifyingMoves) return publish?.();
+    this.notifyingMoves = true;
+    try {
+      publish?.();
+      if (this.match !== m || this.destroyed || this.stopped) return;
+      // A lineup can still change while the initial header is in flight. Nobody may
+      // make the first move until every seat has acknowledged this exact match id.
+      if (this.starting && !m.history.length && !this.everyoneHasIt) {
+        if (publish) this.emit();
+        return;
+      }
+      if (this.starting) {
+        this.starting = false;
+        this.persist();
+        from = 0;
+        this.events.emit('start', { matchId: m.id, seats: [...m.seats], mySeat: m.mySeat });
+      }
+      for (let i = from ?? m.history.length; i < m.history.length; i++) {
+        if (this.destroyed || this.stopped) return;
+        const e = m.history[i];
+        this.events.emit('move', { index: i, seat: e.s, move: cloneJson(e.m), mine: e.s === m.mySeat });
+      }
+    } finally {
+      this.notifyingMoves = false;
     }
-    if (this.starting) return;
+    if (this.destroyed || this.stopped) return;
     const res = this.engine.result(m.state);
     if (res && !this.resultSent && !this.settledFlag) {
       this.resultSent = true;
@@ -822,10 +844,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   /** Take a final history that `peer` left in the mailbox. */
   receiveArchive(peer: PeerId, value: unknown): boolean {
     if (!this.match || !isRecord(value) || value.t !== 'state' || value.v !== TURN_PROTOCOL) return false;
-    const ok = this.onState(peer, value as unknown as StateMsg, true);
-    // whoever stored the final history holds all of it
-    if (ok) this.known.set(peer, Math.max(this.known.get(peer) ?? -1, this.match.history.length));
-    return ok;
+    return this.onState(peer, value as unknown as StateMsg, true);
   }
 
   // ---------------------------------------------------------------- timer
@@ -893,7 +912,7 @@ export class TurnMatch<S, M = unknown, L = unknown> {
   }
 
   private emit(): void {
-    this.events.emit('change');
+    if (!this.destroyed) this.events.emit('change');
   }
 
   on<K extends keyof TurnMatchEvents>(event: K, listener: (...args: TurnMatchEvents[K]) => void) {

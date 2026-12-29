@@ -24,7 +24,7 @@ export const DEFAULT_KDF_ITERATIONS = 60_000;
 const cache = new Map<string, Promise<RoomSecrets>>();
 
 export function roomSecrets(appId: string, code: string, iterations = DEFAULT_KDF_ITERATIONS): Promise<RoomSecrets> {
-  const id = `${appId}\u0000${code}\u0000${iterations}`;
+  const id = JSON.stringify([appId, code, iterations]);
   let pending = cache.get(id);
   if (!pending) {
     pending = (async () => {
@@ -39,10 +39,10 @@ export function roomSecrets(appId: string, code: string, iterations = DEFAULT_KD
       };
     })();
     cache.set(id, pending);
-    pending.catch(() => cache.delete(id));
+    pending.catch(() => { if (cache.get(id) === pending) cache.delete(id); });
     if (cache.size > 64) cache.delete(cache.keys().next().value as string);
   }
-  return pending;
+  return pending.then((s) => ({ ...s, roomKey: s.roomKey.slice(), pairSalt: s.pairSalt.slice() }));
 }
 
 /** A public name derived from the room topic, e.g. the relay topic of one peer. */

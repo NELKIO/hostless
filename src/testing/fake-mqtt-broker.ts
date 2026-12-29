@@ -92,7 +92,8 @@ export class FakeMqttBroker {
           this.stats.connects++;
           const code = this.behaviour.refuseCode ?? 0;
           conn.push(packet(PacketType.Connack, 0, new Uint8Array([0, code])));
-          if (code) conn.socket.serverClose();
+          // Deliver the refusing CONNACK before closing the socket.
+          if (code) this.clock.setTimeout(() => conn.socket.serverClose(), this.behaviour.latency ?? 2);
           else conn.connected = true;
           break;
         }

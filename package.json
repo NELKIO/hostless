@@ -1,6 +1,6 @@
 {
   "name": "hostless",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Serverless multiplayer for static sites: WebRTC when it works, public relays when it doesn't, matches that survive reloads, device sync without accounts.",
   "type": "module",
   "license": "MIT",
@@ -16,6 +16,8 @@
     "README.ru.md",
     "LICENSE",
     "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "docs/endpoints.json",
     "AGENTS.md",
     "CLAUDE.md",
     "docs/*.md",
@@ -37,7 +39,10 @@
       "default": "./dist/testing/index.js"
     },
     "./package.json": "./package.json",
-    "./browser": "./dist/browser/hostless.js",
+    "./browser": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/browser/hostless.js"
+    },
     "./ui/register": {
       "types": "./dist/ui/register.d.ts",
       "default": "./dist/ui/register.js"
@@ -52,7 +57,9 @@
     "test:live": "node scripts/build.mjs --demo && node tests/live/run.mjs",
     "scan": "node scripts/build.mjs && node scripts/scan-endpoints.mjs",
     "demo": "node scripts/build.mjs --demo && node scripts/serve.mjs",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+    "test:package": "node scripts/check-package.mjs",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm test"
   },
   "keywords": [
     "multiplayer",
@@ -83,7 +90,7 @@
     "happy-dom": "^21.0.4",
     "playwright-core": "^1.65.1",
     "typescript": "5.8",
-    "vitest": "^3.2.7",
+    "vitest": "^4.1.12",
     "ws": "^8.23.0"
   },
   "repository": {

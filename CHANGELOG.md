@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 — 2026-12-29
+
+- Add `sendConfirmed()` to links, rooms and channels, plus `Room.linkStats()`. A receipt tracks
+  a specific message's transport ACK, not application processing. Timeouts don't cancel delivery.
+- Add `savedRole()` for TurnMatch and HostAuthority recovery, `Seat.tryRemove()` for checked
+  deletion, and additional session options on the one-call factories. Host recovery with a pin
+  now requires the original identity (`host-mismatch`). Factories reject journals tagged with
+  another protocol (`protocol-mismatch`); pre-0.3 records are assumed compatible until rewritten.
+- Fix delivery and discovery under path refusal, delayed frames, connection churn and relay
+  failures. Correct MQTT and WebRTC lifecycle handling and cap Nostr query responses per relay.
+- Fix journal and lock handling, TurnMatch recovery and event order, HostAuthority retries, and
+  Replica replay and operation ownership. Recover independently verified mailbox finals even
+  when the relay disconnects before completing its query.
+- Protect sync accounts against failed reads and stale controls, use the transaction's current
+  save for atomic merges, and preserve the original timestamp when retrying partial stats writes.
+  PublicStats query budgets can be configured with `maxResponseBytes` and `maxEvents`.
+- Keep host pins in invites, strip old sync keys from shared URLs and improve demo error handling.
+  Update English and Russian usage examples and document privacy and recovery limits. Include
+  TypeScript declarations for `hostless/browser` and check an installed tarball in CI.
+
 ## 0.2.0 — 2026-12-27
 
 - Resume same-session delivery after asymmetric timeouts. Fix ACK handling, path fallback,

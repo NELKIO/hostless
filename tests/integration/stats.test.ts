@@ -22,6 +22,17 @@ function setup(report: () => Report) {
 }
 
 describe('PublicStats', () => {
+  it('retries an unchanged report after one of the relays recovers', async () => {
+    const { make, network, run } = setup(() => ({ games: 1 }));
+    const other = network.add('wss://other.test', { down: true });
+    const stats = make();
+    expect(await run(stats.publish())).toBe(1);
+    other.behaviour.down = false;
+    expect(await run(stats.publish())).toBe(2);
+    expect(other.stored).toHaveLength(1);
+    expect(await run(stats.publish())).toBe(0);
+  });
+
   it('does not rotate the signing key after a transient storage read failure', async () => {
     let games = 3;
     const { stats, storage, run } = setup(() => ({ games }));

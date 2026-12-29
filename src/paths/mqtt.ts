@@ -23,11 +23,18 @@ import { DEFAULT_MQTT_BROKERS } from './defaults.js';
 export interface MqttPathOptions {
   brokers?: readonly string[];
   name?: string;
+  /** Brokers per frame (default 2), rotated separately for each peer and the room. */
   fanout?: number;
   maxFrame?: number;
+  /** MQTT keepalive in seconds (default 30). Zero disables pings and missing-PINGRESP detection. */
   keepaliveS?: number;
   connectTimeoutMs?: number;
   ws?: WsFactory;
+}
+
+interface Route {
+  topic: string;
+  turn: number;
 }
 
 interface BrokerConn {
@@ -48,12 +55,11 @@ export class MqttPath implements Path {
   readonly maxFrame: number;
   readonly events = new Emitter<PathEvents>();
   private conns: BrokerConn[];
-  private roomTopic: string;
+  private room: Route;
   private myTopic: string;
-  private peerTopics = new Map<PeerId, string>();
+  private peers = new Map<PeerId, Route>();
   private closed = false;
   private wasUp = false;
-  private turn = 0;
   private ws: WsFactory;
   private fanout: number;
   private failTimer: unknown;
@@ -65,9 +71,9 @@ export class MqttPath implements Path {
     this.name = o.name ?? 'mqtt';
     this.maxFrame = o.maxFrame ?? 8192;
     this.ws = o.ws ?? defaultWsFactory;
-    this.fanout = Math.max(1, o.fanout ?? 2);
-    this.roomTopic = `hostless/1/${subTopic(ctx.secrets.topic, 'mqtt-room')}`;
-    this.myTopic = this.topicOf(ctx.self);
+    this.fanout = Math.max(1, Math.floor(o.fanout ?? 2) || 1);
+    this.room = { topic: `hostless/1/${subTopic(ctx.secrets.topic, 'mqtt-room')}`, turn: 0 };
+    this.myTopic = this.routeOf(ctx.self).topic;
     this.conns = [...new Set(o.brokers ?? DEFAULT_MQTT_BROKERS)].map((url) => ({ url, client: null, up: false, fails: 0, timer: null, everUp: false, lastError: null, sent: 0 }));
     for (const c of this.conns) this.connect(c);
     this.failTimer = ctx.clock.setTimeout(() => {
@@ -75,10 +81,14 @@ export class MqttPath implements Path {
     }, o.connectTimeoutMs ?? 12_000);
   }
 
-  private topicOf(peer: PeerId): string {
-    let t = this.peerTopics.get(peer);
-    if (!t) this.peerTopics.set(peer, (t = `hostless/1/${subTopic(this.ctx.secrets.topic, `mqtt-peer:${peer}`)}`));
-    return t;
+  private routeOf(peer: PeerId): Route {
+    let route = this.peers.get(peer);
+    if (!route) {
+      route = { topic: `hostless/1/${subTopic(this.ctx.secrets.topic, `mqtt-peer:${peer}`)}`, turn: 0 };
+      this.peers.set(peer, route);
+      if (this.peers.size > Math.max(256, this.ctx.maxPeers)) this.peers.delete(this.peers.keys().next().value!);
+    }
+    return route;
   }
 
   get up(): boolean {
@@ -107,7 +117,7 @@ export class MqttPath implements Path {
     c.client = client;
     client.events.on('connect', () => {
       if (c.client !== client) return;
-      client.subscribe([this.roomTopic, this.myTopic]);
+      client.subscribe([this.room.topic, this.myTopic]);
     });
     client.events.on('subscribed', () => {
       if (c.client !== client) return;
@@ -118,7 +128,7 @@ export class MqttPath implements Path {
       this.changed();
     });
     client.events.on('message', (topic, payload) => {
-      if (c.client !== client || (topic !== this.roomTopic && topic !== this.myTopic)) return;
+      if (c.client !== client || (topic !== this.room.topic && topic !== this.myTopic)) return;
       if (payload.length > this.maxFrame) return;
       this.events.emit('frame', payload.slice(), null);
     });
@@ -149,15 +159,16 @@ export class MqttPath implements Path {
     if (frame.length > this.maxFrame) throw new Error(`mqtt path: frame ${frame.length} > ${this.maxFrame}`);
     const live = this.conns.filter((c) => c.up && c.client);
     if (!live.length) return false;
-    const topic = to === null ? this.roomTopic : this.topicOf(to);
+    // Interleaved traffic for another peer must not pin all retries to the same broker.
+    const route = to === null ? this.room : this.routeOf(to);
     const n = Math.min(live.length, this.fanout);
     let ok = false;
     for (let i = 0; i < n; i++) {
-      const c = live[(this.turn + i) % live.length];
+      const c = live[(route.turn + i) % live.length];
       c.sent++;
-      ok = c.client!.publish(topic, frame) || ok;
+      ok = c.client?.publish(route.topic, frame) || ok;
     }
-    this.turn = (this.turn + n) % live.length;
+    route.turn = (route.turn + n) % live.length;
     return ok;
   }
 
@@ -166,9 +177,10 @@ export class MqttPath implements Path {
     this.closed = true;
     this.ctx.clock.clearTimeout(this.failTimer);
     for (const c of this.conns) {
-      if (c.timer) this.ctx.clock.clearTimeout(c.timer);
-      c.client?.end();
+      if (c.timer !== null) this.ctx.clock.clearTimeout(c.timer);
+      const client = c.client;
       c.client = null;
+      client?.end();
       c.up = false;
     }
     this.events.emit('down');

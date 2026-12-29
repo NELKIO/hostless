@@ -102,6 +102,12 @@ const DEFAULTS: Required<Omit<LinkOptions, 'label'>> = {
 // may not use our smallest path, so inbound payloads need an independent ceiling.
 const MAX_SEGMENT_BYTES = 16_384;
 
+/** Validate at room creation as well as for callers constructing a Link directly. */
+export function checkedSegmentBytes(size: number, limit = MAX_SEGMENT_BYTES): number {
+  if (!Number.isSafeInteger(size) || size < 1) throw new RangeError('hostless: segmentBytes must be a positive integer');
+  return Math.min(size, limit);
+}
+
 interface Pending {
   flags: number;
   payload: Uint8Array;
@@ -112,6 +118,15 @@ interface Pending {
   last: number;
   tries: number;
   paths: string[];
+}
+
+export type DeliveryResult = 'acked' | 'refused' | 'timeout' | 'aborted' | 'disconnected' | 'closed';
+
+export interface DeliveryOptions {
+  /** Stop waiting after this many milliseconds (default 15 seconds). */
+  timeoutMs?: number;
+  /** Cancel the wait, not transmission of an already queued message. */
+  signal?: AbortSignal;
 }
 
 export interface LinkStats {
@@ -127,12 +142,13 @@ export class Link {
   private label: string;
   private txSeq = 0;
   private unacked = new Map<number, Pending>();
+  /** At most one receipt per final segment, never per retry. */
+  private receipts = new Map<number, (result: DeliveryResult) => void>();
   private rxNext = 1;
   private rxBuf = new Map<number, { flags: number; payload: Uint8Array }>();
   private rxParts: Uint8Array[] = [];
   private rxPartBytes = 0;
   private rxDeflated = false;
-  private rxDropping = false;
   private holeSince: number | null = null;
   private ackDue = new Set<string>();
   private ackTimer: unknown = null;
@@ -168,7 +184,7 @@ export class Link {
     opts: LinkOptions = {},
   ) {
     this.o = { ...DEFAULTS, ...Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)) } as typeof this.o;
-    this.o.segmentBytes = Math.min(this.o.segmentBytes, MAX_SEGMENT_BYTES);
+    this.o.segmentBytes = checkedSegmentBytes(this.o.segmentBytes);
     this.label = opts.label ?? peerSid;
     this.lastHeard = clock.now();
     this.cwnd = Math.min(8, this.o.windowRelay);
@@ -258,6 +274,33 @@ export class Link {
 
   /** Queue a message. false: refused (stopped, too large, or the queue is full). */
   send(value: unknown, reliable = true): boolean {
+    return this.enqueue(value, reliable);
+  }
+
+  /** Wait for a cumulative transport ACK, not application processing or durable storage. */
+  async sendConfirmed(value: unknown, { timeoutMs = 15_000, signal }: DeliveryOptions = {}): Promise<DeliveryResult> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fffffff) throw new RangeError('hostless: invalid timeoutMs');
+    if (signal?.aborted) return 'aborted';
+    if (this.stopped) return 'disconnected';
+    return new Promise<DeliveryResult>((resolve) => {
+      const accepted = this.enqueue(value, true, (seq) => {
+        const finish = (result: DeliveryResult) => {
+          this.receipts.delete(seq);
+          this.clock.clearTimeout(timer);
+          signal?.removeEventListener('abort', abort);
+          resolve(result);
+        };
+        const abort = () => finish('aborted');
+        const timer = this.clock.setTimeout(() => finish('timeout'), timeoutMs);
+        this.receipts.set(seq, finish);
+        signal?.addEventListener('abort', abort, { once: true });
+        if (signal?.aborted) abort();
+      });
+      if (!accepted) resolve('refused');
+    });
+  }
+
+  private enqueue(value: unknown, reliable: boolean, onQueued?: (seq: number) => void): boolean {
     if (this.stopped) return false;
     let bytes: Uint8Array;
     try {
@@ -294,6 +337,8 @@ export class Link {
       this.unacked.set(++this.txSeq, { flags: f, payload: part, first: null, last: 0, tries: 0, paths: [] });
     }
     this.stats.sentMessages++;
+    // Register before sending: a synchronous path may deliver the ACK during pump().
+    onQueued?.(this.txSeq);
     this.pump();
     return true;
   }
@@ -342,21 +387,32 @@ export class Link {
       if (seq >= limit) break;
       if (p.first !== null) continue;
       p.first = p.last = now;
-      p.paths = paths;
-      for (const path of paths) this.transmit(path, seq, p);
+      p.paths = paths.filter((path) => this.transmit(path, seq, p));
+      if (!p.paths.length) {
+        // A path may be up but unable to queue this frame. Try the remaining paths before waiting.
+        for (const { name } of this.io.paths()) {
+          if (!paths.includes(name) && this.transmit(name, seq, p)) p.paths.push(name);
+        }
+        if (!p.paths.length) {
+          // Keep the sent prefix contiguous: a cumulative ACK must never cover an unsent segment.
+          p.first = null;
+          break;
+        }
+      }
       // A piggybacked ACK cannot report missing segments.
-      if (!this.rxBuf.size) for (const path of paths) this.ackDue.delete(path);
+      if (!this.rxBuf.size) for (const path of p.paths) this.ackDue.delete(path);
     }
   }
 
-  private transmit(path: string, seq: number, p: Pending): void {
+  private transmit(path: string, seq: number, p: Pending): boolean {
     const seg = encodeSegment({ t: SegType.Data, fs: this.mySid, ts: this.peerSid, seq, ack: this.rxNext - 1, flags: p.flags, payload: p.payload });
+    if (!this.io.send(path, seg)) return false;
     this.stats.sentSegments++;
-    this.io.send(path, seg);
+    return true;
   }
 
-  private ctl(path: string, seg: Segment): void {
-    this.io.send(path, encodeSegment(seg));
+  private ctl(path: string, seg: Segment): boolean {
+    return this.io.send(path, encodeSegment(seg));
   }
 
   private ping(path: string): void {
@@ -394,11 +450,10 @@ export class Link {
     const open = new Set(this.io.paths().map((p) => p.name));
     let sent = false;
     for (const path of this.ackDue) {
-      if (!open.has(path)) continue;
-      this.ctl(path, seg);
-      sent = true;
+      if (open.delete(path) && this.ctl(path, seg)) sent = true;
     }
-    if (!sent) for (const path of this.best()) this.ctl(path, seg);
+    // A reachable inbound path can refuse outgoing frames, even when it is our preferred path.
+    if (!sent) for (const path of open) this.ctl(path, seg);
     // A burst may end before a direct path's gap is old enough for a SACK.
     if (untilHole > 0) this.scheduleAck(untilHole);
     else this.ackDue.clear();
@@ -430,7 +485,8 @@ export class Link {
     const budget = Math.min(MAX_SEGMENT_BYTES, this.o.maxMessageBytes);
     switch (seg.t) {
       case SegType.Data:
-        if (seg.payload.length > budget) return;
+        // JSON fragments are never empty. Empty parts could grow rxParts without using its byte budget.
+        if (!seg.payload.length || seg.payload.length > budget) return;
         fresh = this.onAck(seg.ack, now) || (seg.seq >= this.rxNext && !this.rxBuf.has(seg.seq) && seg.seq <= this.rxNext + this.o.maxQueued);
         break;
       case SegType.Ack:
@@ -517,10 +573,8 @@ export class Link {
       this.rxParts = [];
       this.rxPartBytes = 0;
       this.rxDeflated = (flags & FLAG_DEFLATED) !== 0;
-      this.rxDropping = false;
-    }
-    if (this.rxDropping) {
-      if (flags & FLAG_LAST) this.rxDropping = false;
+    } else if (!this.rxParts.length) {
+      // No FIRST, or the current message already exceeded the byte budget.
       return;
     }
     this.rxParts.push(payload);
@@ -528,7 +582,7 @@ export class Link {
     if (this.rxPartBytes > this.o.maxMessageBytes) {
       netlog('link-oversize', { peer: this.label, bytes: this.rxPartBytes });
       this.rxParts = [];
-      this.rxDropping = !(flags & FLAG_LAST);
+      this.rxPartBytes = 0;
       return;
     }
     if (!(flags & FLAG_LAST)) return;
@@ -604,6 +658,7 @@ export class Link {
         }
       }
       this.unacked.delete(seq);
+      this.receipts.get(seq)?.('acked');
       acked++;
     }
     this.grow(acked);
@@ -659,6 +714,7 @@ export class Link {
 
   /** The peer page restarted (new session): forget every sequence state. */
   reset(peerSid: string): void {
+    for (const finish of this.receipts.values()) finish('disconnected');
     this.peerSid = peerSid;
     this.txSeq = 0;
     this.unacked.clear();
@@ -669,6 +725,10 @@ export class Link {
     this.holeSince = null;
     this.cancelAck();
     this.ackDue.clear();
+    this.rtts.clear();
+    this.lastRx.clear();
+    this.openedAt.clear();
+    this.lastPing.clear();
     this.srtt = null;
     this.rttvar = 0;
     this.directSuspectAt = null;
@@ -684,8 +744,9 @@ export class Link {
     this.lastHeard = this.clock.now();
   }
 
-  stop(): void {
+  stop(reason: 'closed' | 'disconnected' = 'disconnected'): void {
     this.stopped = true;
+    for (const finish of this.receipts.values()) finish(reason);
     this.cancelAck();
     this.unacked.clear();
     this.rxBuf.clear();

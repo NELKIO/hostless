@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { ALPHABET, formatCode, formatSyncKey, inviteLink, newRoomCode, newSyncKey, parseRoomCode, parseSyncKey, parseHostHint } from '../../src/code.js';
+import { describe, expect, it, vi } from 'vitest';
+import { ALPHABET, consumeLinkParam, formatCode, formatSyncKey, inviteLink, newRoomCode, newSyncKey, parseRoomCode, parseSyncKey, parseHostHint } from '../../src/code.js';
 import { ManualClock } from '../../src/util/timers.js';
 import { Emitter } from '../../src/util/emitter.js';
 import { backoff, BoundedSet } from '../../src/util/backoff.js';
@@ -26,6 +26,27 @@ describe('room codes', () => {
     expect(parseRoomCode(formatCode(code))).toBe(code);
   });
 
+  it.each(['game[id]', 'game id', 'комната', 'game&slot=1'])('round-trips and consumes the custom parameter %s', (param) => {
+    const code = 'ABCDEFGHJK';
+    const link = inviteLink(code, { base: '/play', param });
+    expect(parseRoomCode(link, { param })).toBe(code);
+    expect(parseRoomCode(`?${encodeURIComponent(param.toUpperCase())}=${code}`, { param })).toBe(code);
+    const replaceState = vi.fn();
+    vi.stubGlobal('location', { pathname: '/play', search: '?lang=en', hash: `#keep=%20&${link.split('#')[1]}&flag` });
+    vi.stubGlobal('history', { state: null, replaceState });
+    try {
+      consumeLinkParam(param);
+      expect(replaceState).toHaveBeenCalledWith(null, '', '/play?lang=en#keep=%20&flag');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps accepting literal parameter names and prefers a decoded fragment over the query', () => {
+    expect(parseRoomCode('#game[id]=ABCDEFGHJK', { param: 'game[id]' })).toBe('ABCDEFGHJK');
+    expect(parseRoomCode('?game[id]=MNPQRSTUVW#game%5bid%5d=ABCDEFGHJK', { param: 'game[id]' })).toBe('ABCDEFGHJK');
+  });
+
   it('rejects wrong length or look-alike symbols', () => {
     expect(parseRoomCode('ABCDEFGHJ')).toBeNull();
     expect(parseRoomCode('ABCDEFGHJI')).toBeNull();
@@ -50,6 +71,17 @@ describe('room codes', () => {
     expect(parseHostHint(link)).toBe('abcd1234');
     expect(parseHostHint(inviteLink('MNPQRSTUVW', { base }))).toBeNull();
     expect(parseSyncKey(inviteLink('B'.repeat(32), { base, param: 'sync' }))).toBe('B'.repeat(32));
+  });
+
+  it('never shares a previous sync key, room or host in an invite query', () => {
+    const base = `https://a.b/game?lang=ru&%73ync=${'A'.repeat(32)}&HOST=12345678&room=ABCDEFGHJK&duel=old&flag&x=%20#old`;
+    const link = inviteLink('MNPQRSTUVW', { base, param: 'duel' });
+    expect(link).toBe('https://a.b/game?lang=ru&flag&x=%20#duel=MNPQRSTUVW');
+    expect(parseSyncKey(link)).toBeNull();
+  });
+
+  it('does not inject extra fragment parameters from an invite value', () => {
+    expect(parseHostHint(inviteLink('bad&host=12345678', { base: '/game' }))).toBeNull();
   });
 
   it('builds invite links in the fragment', () => {

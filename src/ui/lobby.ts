@@ -42,9 +42,10 @@ export class HostlessLobby extends HostlessElement {
 
   private mode: Mode = 'create';
   private created: string | null = null;
+  // Keep the pin with the formatted Join input, even while creating a different room.
   private invite: { code: string; host: string | null } | null = null;
-  private joinError = '';
-  private notice = '';
+  private joinError: 'badCode' | 'emptyCode' | '' = '';
+  private notice: 'copied' | 'copyFailed' | '' = '';
   private started = false;
   private _room: RoomLike | null = null;
   private offRoom: Unsubscribe | null = null;
@@ -71,6 +72,7 @@ export class HostlessLobby extends HostlessElement {
     if (next === this._room) return;
     this.unsubscribe();
     this._room = next;
+    this.notice = '';
     if (this.connected) this.subscribe();
     this.refresh();
   }
@@ -161,7 +163,7 @@ export class HostlessLobby extends HostlessElement {
     const text = String(value ?? '').trim();
     const code = text ? parseRoomCode(text, { param: this.param, length: this.codeLength }) : null;
     if (!code) {
-      this.joinError = this.t(text ? 'badCode' : 'emptyCode');
+      this.joinError = text ? 'badCode' : 'emptyCode';
       this.mode = 'join';
       this.refresh();
       return null;
@@ -185,7 +187,8 @@ export class HostlessLobby extends HostlessElement {
 
   private async copy(link: string): Promise<void> {
     const ok = await copyText(link);
-    this.notice = this.t(ok ? 'copied' : 'copyFailed');
+    if (this.root.querySelector<HTMLInputElement>('[data-focus=invite]')?.value !== link) return;
+    this.notice = ok ? 'copied' : 'copyFailed';
     this.refresh();
   }
 
@@ -198,7 +201,7 @@ export class HostlessLobby extends HostlessElement {
   }
 
   private inviteBlock(code: string): HTMLElement {
-    const link = this.link(code);
+    const link = this.link(code, this._room && this.invite?.code === code ? this.invite.host ?? undefined : undefined);
     const field = el('input', {
       attrs: { type: 'text', readonly: true, value: link, 'aria-label': this.t('linkField'), class: 'mono', 'data-focus': 'invite' },
       on: { focus: (e) => (e.target as HTMLInputElement).select?.() },
@@ -263,7 +266,7 @@ export class HostlessLobby extends HostlessElement {
         },
         el('label', { text: this.t('inputLabel'), attrs: { for: input.id } }),
         el('div', { class: 'row' }, el('div', { class: 'grow' }, input), el('button', { class: 'primary', text: this.t('joinRoom'), attrs: { type: 'submit', 'data-focus': 'join' } })),
-        el('p', { class: 'error', text: this.joinError, attrs: { id: errorId, role: 'alert' } }),
+        el('p', { class: 'error', text: this.joinError && this.t(this.joinError), attrs: { id: errorId, role: 'alert' } }),
       );
     }
     return [tabs, panel];
@@ -306,7 +309,7 @@ export class HostlessLobby extends HostlessElement {
   protected render(): void {
     const room = this._room;
     const roomCode = room ? (parseRoomCode(room.code ?? '', { param: this.param, length: this.codeLength }) ?? this.created) : null;
-    const status = el('p', { class: 'muted', text: this.notice, attrs: { role: 'status', 'aria-live': 'polite', 'data-notice': '' } });
+    const status = el('p', { class: 'muted', text: this.notice && this.t(this.notice), attrs: { role: 'status', 'aria-live': 'polite', 'data-notice': '' } });
     const body: Array<HTMLElement | null> = room
       ? [roomCode ? this.inviteBlock(roomCode) : null, status, this.peersSection()]
       : [...this.formView(), status];

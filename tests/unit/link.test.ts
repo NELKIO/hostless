@@ -70,6 +70,22 @@ function harness(chans: Partial<Chan>[], seed = 1, opts: LinkOptions = {}, optsB
 }
 
 describe('link', () => {
+  it.each([-1, 0, 0.5, NaN])('rejects invalid segmentBytes %s before accepting messages', (segmentBytes) => {
+    expect(() => harness([{}], 1, { segmentBytes })).toThrow(/segmentBytes/);
+  });
+
+  it('never retains an unbounded run of zero-byte fragments or advances the receive sequence for them', () => {
+    const h = harness([{ direct: true }]);
+    h.clock.advance(10);
+    for (let seq = 1; seq <= 8; seq++) {
+      h.b.receive('p0', { t: SegType.Data, fs: h.a.mySid, ts: h.b.mySid, seq, ack: 0, flags: seq === 1 ? FLAG_FIRST : 0, payload: new Uint8Array() });
+    }
+    expect(h.b.lastHeard).toBe(0);
+    h.a.send('first');
+    h.clock.advance(100);
+    expect(h.got.b).toEqual(['first']);
+  });
+
   it('delivers in order over one path', () => {
     const h = harness([{ direct: true }]);
     h.a.pathUp('p0');
@@ -142,6 +158,45 @@ describe('link', () => {
     h.a.receive('p0', { ...sack, ack: 2, missing: [] });
     expect(h.a.lastHeard).toBe(h.clock.now());
     expect(h.a.idle).toBe(true);
+  });
+
+  it('uses the relay when the otherwise healthy direct path refuses to queue data', () => {
+    const clock = new ManualClock(0);
+    const attempts: string[] = [];
+    const link = new Link('aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb', {
+      paths: () => [{ name: 'direct', direct: true }, { name: 'relay', direct: false }],
+      send: (path, bytes) => {
+        if (decodeSegment(bytes)?.t === SegType.Data) attempts.push(path);
+        return path === 'relay';
+      },
+      deliver: () => {}, staleTarget: () => {}, bye: () => {},
+    }, clock);
+    link.pathUp('direct');
+    link.send('queued');
+    expect(attempts).toEqual(['direct', 'relay']);
+  });
+
+  it('does not count a refused send as in flight or retire it on an impossible ACK', () => {
+    const clock = new ManualClock(0);
+    let writable = false;
+    const sent: number[] = [];
+    const link = new Link('aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb', {
+      paths: () => [{ name: 'relay', direct: false }],
+      send: (_, bytes) => {
+        const seg = decodeSegment(bytes);
+        if (writable && seg?.t === SegType.Data) sent.push(seg.seq);
+        return writable;
+      },
+      deliver: () => {}, staleTarget: () => {}, bye: () => {},
+    }, clock);
+    expect(link.send('queued')).toBe(true);
+    clock.advance(10);
+    link.receive('relay', { t: SegType.Ack, fs: link.peerSid, ts: link.mySid, ack: 1, missing: [] });
+    expect(link.queued).toBe(1);
+    expect(link.lastHeard).toBe(0);
+    writable = true;
+    link.tick();
+    expect(sent).toEqual([1]);
   });
 
   it('ignores acknowledgements beyond the sent window, including piggybacked ones', () => {
@@ -295,6 +350,18 @@ describe('link', () => {
     h.clock.advance(500);
     expect(h.got.b).toEqual([reliable, unreliable]);
     expect(h.a.idle).toBe(true);
+  });
+
+  it('ignores orphan continuations, including after a session reset, and recovers at FIRST', () => {
+    const h = harness([{ direct: true }]);
+    const seg = { t: SegType.Data as const, fs: h.a.mySid, ts: h.b.mySid, ack: 0, payload: new Uint8Array([49]) };
+    h.b.receive('p0', { ...seg, seq: 1, flags: FLAG_LAST });
+    h.b.receive('p0', { ...seg, seq: 2, flags: FLAG_FIRST });
+    const fs = 'cccccccccccccccc';
+    h.b.reset(fs);
+    h.b.receive('p0', { ...seg, fs, seq: 1, flags: FLAG_LAST });
+    h.b.receive('p0', { ...seg, fs, seq: 2, flags: FLAG_FIRST | FLAG_LAST });
+    expect(h.got.b).toEqual([1]);
   });
 
   it('rejects oversized inbound segments before updating counters or liveness', () => {

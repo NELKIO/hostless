@@ -15,14 +15,16 @@
     </header>
     <div id="error" role="alert"></div>
     <section class="card" id="lobby-card">
-      <p class="muted">A turn-based match (TurnMatch): moves are signed, saved before they are sent, and survive reloads. Close this tab mid-game and reopen the link.</p>
+      <p class="muted">A turn-based match (TurnMatch): moves are signed, saved before they are sent, and survive reloads when browser storage and Web Locks are available.</p>
       <hostless-lobby id="lobby"></hostless-lobby>
       <button id="retry" hidden>Retry</button>
     </section>
     <section class="card" id="game" hidden>
+      <p id="warning" role="status" hidden></p>
       <strong id="players"></strong>
       <div class="board" id="board"></div>
       <div class="status" id="status" aria-live="polite"></div>
+      <input id="invite-link" type="text" readonly aria-label="Invite link" hidden />
       <div class="row" style="justify-content: center; margin-top: 12px">
         <button id="invite" hidden>Copy invite</button>
         <button id="leave">Leave</button>

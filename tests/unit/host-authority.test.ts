@@ -56,6 +56,67 @@ async function journal(role: 'host' | 'guest') {
 }
 
 describe('host authority', () => {
+  it('a destroyed authority cannot act, release or change a resumed host journal', async () => {
+    const w = world();
+    const { seat } = await journal('host');
+    const room = await w.join({ identity: seat.identity });
+    const opts = { room, engine: arena, role: 'host' as const, seat, clock: w.clock };
+    const old = new HostAuthority(opts);
+    const guest = new HostAuthority({ room: await w.join(), engine: arena, role: 'guest', clock: w.clock });
+    await w.run(3000);
+    old.destroy();
+    guest.destroy();
+    const current = new HostAuthority(opts);
+    expect(current.act({ heal: true })).toBe(2);
+    expect([old.act({ hit: 1 }), old.release(guest.room.peerId), guest.act({ heal: true })]).toEqual([null, false, null]);
+    expect(seat.journal!.state).toEqual(current.state);
+  });
+
+  it('does not send a queued join after immediate destroy', async () => {
+    const { w, host } = await setup(0);
+    const room = await w.join();
+    await w.run(2000);
+    const guest = new HostAuthority({ room, engine: arena, role: 'guest', host: host.host!, clock: w.clock });
+    guest.destroy();
+    await w.run(500);
+    expect(host.seats[room.peerId]).toBeUndefined();
+  });
+
+  it('refuses to resume incompatible host journals without replacing them or assigning seat zero to a guest', async () => {
+    const w = world();
+    const { seat } = await journal('host');
+    const room = await w.join({ identity: seat.identity, link: { maxMessageBytes: 1024 } });
+    const opts = { room, engine: arena, role: 'host' as const, seat, clock: w.clock, maxSeats: 2 };
+    const host = new HostAuthority(opts);
+    host.destroy();
+    const saved = seat.journal!;
+    const other = (await w.join()).peerId;
+    for (const damaged of [
+      { ...saved, code: 'different' }, { ...saved, state: null }, { ...saved, seq: -1 },
+      { ...saved, seats: {} }, { ...saved, seats: { ...saved.seats, [other]: 0 } },
+      { ...saved, seats: { ...saved.seats, [other]: 2 } },
+      { ...saved, seats: { ...saved.seats, [other]: 1 }, answered: { [other]: [['request', null] as [string, unknown]] } },
+      { ...saved, state: { ...saved.state!, log: ['x'.repeat(1024)] } },
+    ]) {
+      seat.save(damaged);
+      expect(() => new HostAuthority(opts)).toThrow(/host journal/);
+      expect(seat.journal).toEqual(damaged);
+    }
+  });
+
+  it('keeps the host pin but not a damaged guest seat on reload', async () => {
+    const w = world();
+    const { seat } = await journal('guest');
+    const room = await w.join({ identity: seat.identity });
+    const host = await w.join();
+    seat.save({ v: 1, code: room.code, role: 'guest', host: host.peerId, seq: 1, seats: { [room.peerId]: 0 }, state: arena.init() });
+    const guest = new HostAuthority({ room, seat, role: 'guest', engine: arena, clock: w.clock });
+    expect(guest.host).toBe(host.peerId);
+    expect(guest.seatNumber).toBeNull();
+    expect(guest.state).toBeNull();
+    expect(guest.act({ heal: true })).toBeNull();
+  });
+
   it('refuses to start if the initial host state cannot be committed', async () => {
     const w = world();
     const { storage, seat } = await journal('host');
@@ -177,6 +238,79 @@ describe('host authority', () => {
     expect(requests.filter((m) => m.t === 'req')).toHaveLength(1);
   });
 
+  it('does not reseat a released guest when a cached-seat join retry is in flight', async () => {
+    const w = world({ media: { direct: { direct: true, latency: 15 } } });
+    const host = new HostAuthority({ room: await w.join(), engine: arena, role: 'host', clock: w.clock });
+    const { seat } = await journal('guest');
+    const room = await w.join({ identity: seat.identity });
+    const opts = { room, engine: arena, role: 'guest' as const, seat, clock: w.clock };
+    const guest = new HostAuthority(opts);
+    await w.run(3000);
+    expect(guest.seatNumber).toBe(1);
+    guest.destroy();
+
+    w.net.set('direct', { latency: 1200 });
+    const joins = collect<{ t: string }>(host.room, 'ha');
+    const restored = new HostAuthority(opts);
+    const seen: string[] = [];
+    restored.on('seat', () => seen.push('seat'));
+    restored.on('released', () => seen.push('released'));
+    // The host received the first join, but the welcome is still in flight at the 2s retry.
+    await w.run(2100);
+    expect(host.release(room.peerId)).toBe(true);
+    await w.run(6000);
+    expect(joins.filter((m) => m.t === 'join')).toHaveLength(2);
+    expect(seen).toEqual(['seat', 'released']);
+    expect(host.seats[room.peerId]).toBeUndefined();
+    expect(restored.seatNumber).toBeNull();
+  });
+
+  it('accepts legacy joins without an attempt id again after a room restart', async () => {
+    const { w, host } = await setup(0);
+    const room = await w.join();
+    await w.run(1500);
+    const join = (r: Room) => r.channel('ha').send(host.room.peerId, { v: AUTHORITY_PROTOCOL, t: 'join', meta: {} });
+    join(room);
+    await w.run(500);
+    expect(host.release(room.peerId)).toBe(true);
+    join(room);
+    await w.run(500);
+    expect(host.seats[room.peerId]).toBeUndefined();
+    crash(room);
+    const restarted = await w.join({ identity: room.identity });
+    await w.run(1500);
+    join(restarted);
+    await w.run(500);
+    expect(host.seats[room.peerId]).toBe(1);
+  });
+
+  it('retries a refused rejoin even when a restored guest has a cached seat', async () => {
+    const { w, host } = await setup(0);
+    const { seat } = await journal('guest');
+    const room = await w.join({ identity: seat.identity });
+    const opts = { room, engine: arena, role: 'guest' as const, seat, clock: w.clock };
+    const guest = new HostAuthority(opts);
+    await w.run(3000);
+    guest.destroy();
+    expect(host.release(room.peerId)).toBe(true);
+    await w.run(500);
+    const send = room.send.bind(room);
+    let refused = false;
+    vi.spyOn(room, 'send').mockImplementation((p, data, options) => {
+      if (!refused && (data as { t: string }).t === 'join') {
+        refused = true;
+        return false;
+      }
+      return send(p, data, options);
+    });
+    const restored = new HostAuthority(opts);
+    expect(restored.seatNumber).toBe(1);
+    await w.run(6000);
+    expect(refused).toBe(true);
+    expect(host.seats[room.peerId]).toBe(1);
+    expect(restored.state).toEqual(host.state);
+  });
+
   it('a full room invalidates the saved seat of a guest released while offline', async () => {
     const { w, host } = await setup(0, 2);
     const { seat } = await journal('guest');
@@ -258,6 +392,20 @@ describe('host authority', () => {
     expect(again.state!.players[1].hp).toBe(61);
   });
 
+  it('does not report a healthy host offline when heartbeatMs is below the timer resolution', async () => {
+    const w = world();
+    const opts = { engine: arena, clock: w.clock, heartbeatMs: 50 };
+    const host = new HostAuthority({ ...opts, room: await w.join(), role: 'host' });
+    const guest = new HostAuthority({ ...opts, room: await w.join(), role: 'guest' });
+    const seen: boolean[] = [];
+    guest.on('host', ({ online }) => seen.push(online));
+    await w.run(3000);
+    expect(seen).toEqual([true]);
+    host.destroy();
+    await w.run(3000);
+    expect(seen).toEqual([true, false]);
+  });
+
   it('seats guests and keeps every copy equal', async () => {
     const { w, host, gs } = await setup(2);
     await w.run(4000);
@@ -310,6 +458,65 @@ describe('host authority', () => {
     expect(host.version).toBe(before);
     expect(host.state).toEqual({ text: '' });
     expect(guest.state).toEqual(host.state);
+  });
+
+  it('rejects actions when the validator throws without wedging a guest request', async () => {
+    const w = world();
+    const engine = { ...arena, validateAction: (action: unknown) => (action as Action).hasOwnProperty('heal') };
+    const host = new HostAuthority({ room: await w.join(), engine, role: 'host', clock: w.clock });
+    const guest = new HostAuthority({ room: await w.join(), engine, role: 'guest', clock: w.clock });
+    await w.run(3000);
+    const rejected: string[] = [];
+    guest.on('rejected', ({ reason }) => rejected.push(reason));
+    guest.act(null as unknown as Action);
+    await w.run(500);
+    expect(rejected).toEqual(['invalid']);
+    expect(host.act(null as unknown as Action)).toBeNull();
+    expect(host.version).toBe(1);
+  });
+
+  it('returns a transferable rejection even if the engine reason is oversized', async () => {
+    const w = world();
+    const opts = { link: { maxMessageBytes: 1024 } };
+    const engine = { ...arena, apply: () => 'é'.repeat(600) };
+    const host = new HostAuthority({ room: await w.join(opts), engine, role: 'host', clock: w.clock });
+    const guest = new HostAuthority({ room: await w.join(opts), engine, role: 'guest', clock: w.clock });
+    await w.run(3000);
+    const rejected: string[] = [];
+    guest.on('rejected', ({ reason }) => rejected.push(reason));
+    guest.act({ heal: true });
+    await w.run(6000);
+    expect(rejected).toEqual(['too large']);
+    expect(host.version).toBe(1);
+  });
+
+  it('ignores malformed host announcements before pinning and malformed state or acknowledgments afterwards', async () => {
+    const w = world();
+    const room = await w.join();
+    const peer = await w.join();
+    const guest = new HostAuthority({ room, engine: arena, role: 'guest', clock: w.clock });
+    await w.run(2000);
+    const send = (msg: object) => peer.send(room.peerId, { v: AUTHORITY_PROTOCOL, ...msg }, { channel: 'ha' });
+    send({ t: 'host' });
+    await w.run(500);
+    expect(guest.host).toBeNull();
+    send({ t: 'host', seq: 1, hash: 'test' });
+    send({ t: 'welcome', seat: 0, seq: 1, state: arena.init() });
+    await w.run(500);
+    expect(guest.seatNumber).toBeNull();
+    send({ t: 'welcome', seat: 1, seq: 1, state: arena.init() });
+    await w.run(500);
+    const accepted: number[] = [];
+    guest.on('accepted', ({ seq }) => accepted.push(seq));
+    const id = guest.act({ heal: true });
+    send({ t: 'ok', id, seq: -1 });
+    send({ t: 'ok', id, seq: 2 });
+    send({ t: 'snap', seq: 3 });
+    send({ t: 'act', seq: 4, seat: 1, kind: 'leave' });
+    await w.run(500);
+    expect(accepted).toEqual([2]);
+    expect(guest.version).toBe(1);
+    expect(guest.state).toEqual(arena.init());
   });
 
   it('rejects invalid actions with a reason', async () => {

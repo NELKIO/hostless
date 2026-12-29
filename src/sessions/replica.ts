@@ -9,7 +9,9 @@
  *   - `ordered()` / `fold()`: a total order by (lamport, author, seq), identical on every device, for
  *     apps whose ops do not commute; `fold` recomputes from the first out-of-order insertion only.
  * Anti-entropy: each replica sends its version vector every `syncMs`; a peer answers with the ops the
- * vector lacks.
+ * vector lacks. When the vector exceeds the room's byte limit, sync replays one rotating batch of
+ * signed ops per interval instead. Recovery can take a full pass and duplicates cost bandwidth, but
+ * splitting the vector would ask for every omitted author's entire history with each fragment.
  *
  * Own ops are committed to the seat journal (with the identity that signs them) before they are sent:
  * losing the journal also loses that identity, so a sequence number can never be reused. That is the
@@ -51,7 +53,7 @@ export interface ReplicaEvents<T> {
   [event: string]: unknown[];
   op: [op: Op<T>, info: { mine: boolean }];
   change: [];
-  /** an authentic op failed validation: that author's later ops are ignored from now on */
+  /** An authentic op failed validation. Blocks for authors without stored ops can expire under churn. */
   invalid: [info: { author: PeerId; n: number }];
   'storage-error': [];
 }
@@ -76,6 +78,7 @@ export interface ReplicaOptions<T> {
 type Msg<T> = { v: number; t: 'ops'; doc: string; ops: Op<T>[] } | { v: number; t: 'vec'; doc: string; vec: VersionVector; reply?: boolean };
 
 const MAX_BATCH = 150;
+const MAX_INACTIVE_BLOCKS = 256;
 
 export class Replica<T = unknown> {
   readonly events = new Emitter<ReplicaEvents<T>>();
@@ -90,9 +93,11 @@ export class Replica<T = unknown> {
   private pending = new Map<PeerId, Map<number, Op<T>>>();
   /** First authentic but invalid sequence per author. Earlier ops may still be in flight. */
   private blockedFrom = new Map<PeerId, number>();
+  private inactiveBlocks = new Set<PeerId>();
   private incompleteJournal = false;
   private pendingCount = 0;
   private log: Op<T>[] = [];
+  private replayCursor = 0;
   private sorted: Op<T>[] = [];
   private lamport = 0;
   private outbox: Op<T>[] = [];
@@ -101,6 +106,7 @@ export class Replica<T = unknown> {
   private foldCache: { reducer: unknown; init: unknown; count: number; state: unknown } | null = null;
   private offs: Array<() => void> = [];
   private timer: unknown;
+  private destroyed = false;
 
   constructor(opts: ReplicaOptions<T>) {
     this.room = opts.room;
@@ -116,7 +122,9 @@ export class Replica<T = unknown> {
       this.ingest(j.ops, false);
       // A damaged journal or stricter options must not let us overwrite or reissue a signed op.
       const restored = this.byAuthor.get(this.room.peerId)?.length ?? 0;
-      this.incompleteJournal = j.ops.filter((op) => op?.a === this.room.peerId).length !== restored;
+      this.incompleteJournal = j.ops.some((op) => !isPeerId(op?.a)) || j.ops.filter((op) => op.a === this.room.peerId).length !== restored;
+    } else if (this.journalSeat && j !== null) {
+      this.incompleteJournal = true;
     }
     const ch = this.room.channel<Msg<T>>(this.channelName);
     this.offs.push(
@@ -132,12 +140,12 @@ export class Replica<T = unknown> {
 
   /** ops in the order this replica applied them */
   ops(): Op<T>[] {
-    return this.log.slice();
+    return this.log.map(cloneJson);
   }
 
   /** ops in the total order shared by every replica */
   ordered(): Op<T>[] {
-    return this.sorted.slice();
+    return this.sorted.map(cloneJson);
   }
 
   get size(): number {
@@ -162,14 +170,9 @@ export class Replica<T = unknown> {
    */
   fold<S>(reducer: (state: S, op: Op<T>) => S, init: S): S {
     const c = this.foldCache;
-    if (c && c.reducer === reducer && c.init === init && c.count <= this.sorted.length) {
-      let state = c.state as S;
-      for (let i = c.count; i < this.sorted.length; i++) state = reducer(state, this.sorted[i]);
-      this.foldCache = { reducer, init, count: this.sorted.length, state };
-      return state;
-    }
-    let state = init;
-    for (const op of this.sorted) state = reducer(state, op);
+    const cached = c && c.reducer === reducer && c.init === init && c.count <= this.sorted.length;
+    let state = cached ? (c.state as S) : init;
+    for (let i = cached ? c.count : 0; i < this.sorted.length; i++) state = reducer(state, cloneJson(this.sorted[i]));
     this.foldCache = { reducer, init, count: this.sorted.length, state };
     return state;
   }
@@ -178,6 +181,7 @@ export class Replica<T = unknown> {
 
   /** Add an op of ours. null: invalid, at capacity or unsafe to store; not applied or sent. */
   push(input: T): Op<T> | null {
+    if (this.destroyed) return null;
     const me = this.room.peerId;
     if (this.incompleteJournal || this.pending.has(me) || this.blockedFrom.has(me)) {
       this.events.emit('storage-error');
@@ -193,7 +197,8 @@ export class Replica<T = unknown> {
     if (op === undefined || !this.valid(op, me)) return null;
     const n = (this.byAuthor.get(me)?.length ?? 0) + 1;
     const l = this.lamport + 1;
-    const at = this.clock.now();
+    const at = Math.trunc(this.clock.now());
+    if (!Number.isSafeInteger(at)) return null;
     const stamped: Op<T> = { a: me, n, l, at, op, sig: this.room.identity.signValue({ doc: this.doc, a: me, n, l, at, op }) };
     if (!this.room.fits(this.opsMessage([stamped]), this.channelName)) return null;
     if (this.journalSeat && !this.journalSeat.commit(this.journal(stamped))) {
@@ -201,11 +206,11 @@ export class Replica<T = unknown> {
       return null;
     }
     this.accept(stamped);
-    this.events.emit('op', stamped, { mine: true });
-    this.events.emit('change');
     this.outbox.push(stamped);
-    if (!this.flushTimer) this.flushTimer = this.clock.setTimeout(() => this.flush(), this.o.batchMs);
-    return stamped;
+    if (this.flushTimer === null) this.flushTimer = this.clock.setTimeout(() => this.flush(), this.o.batchMs);
+    this.events.emit('op', cloneJson(stamped), { mine: true });
+    if (!this.destroyed) this.events.emit('change');
+    return cloneJson(stamped);
   }
 
   private flush(): void {
@@ -231,11 +236,11 @@ export class Replica<T = unknown> {
       budget -= take.length;
       out.push(...take);
     }
-    return { v: 1, code: this.room.code, doc: this.doc, ops: out };
+    return { v: 1, code: this.room.code, doc: this.doc, ops: cloneJson(out) };
   }
 
   private scheduleSave(): void {
-    if (!this.journalSeat || this.incompleteJournal || this.saveTimer) return;
+    if (!this.journalSeat || this.incompleteJournal || this.saveTimer !== null) return;
     this.saveTimer = this.clock.setTimeout(() => {
       this.saveTimer = null;
       this.journalSeat?.save(this.journal());
@@ -280,9 +285,20 @@ export class Replica<T = unknown> {
 
   private valid(op: T, author: PeerId): boolean {
     try {
-      return this.validate(op, author);
+      return this.validate(cloneJson(op), author);
     } catch {
       return false;
+    }
+  }
+
+  /** Stored prefixes and tails already count against maxOps. Only other identities need eviction. */
+  private cacheInactiveBlock(author: PeerId): void {
+    if (!this.blockedFrom.has(author) || author === this.room.peerId || this.byAuthor.has(author) || this.pending.has(author)) return;
+    this.inactiveBlocks.add(author);
+    if (this.inactiveBlocks.size > MAX_INACTIVE_BLOCKS) {
+      const oldest = this.inactiveBlocks.values().next().value!;
+      this.inactiveBlocks.delete(oldest);
+      this.blockedFrom.delete(oldest);
     }
   }
 
@@ -292,7 +308,10 @@ export class Replica<T = unknown> {
       if (a === author && this.pending.size > 1) continue;
       buf.delete(Math.max(...buf.keys()));
       this.pendingCount--;
-      if (!buf.size) this.pending.delete(a);
+      if (!buf.size) {
+        this.pending.delete(a);
+        if (a !== author) this.cacheInactiveBlock(a); // the incoming prefix keeps its own author active
+      }
       return;
     }
   }
@@ -300,8 +319,17 @@ export class Replica<T = unknown> {
   /** Take ops from anywhere (network, journal); returns how many became applicable. */
   private ingest(list: unknown[], emit: boolean): number {
     let applied = 0;
+    const deliver = (op: Op<T>) => {
+      this.accept(op);
+      applied++;
+      if (emit) {
+        // A listener can destroy this replica and immediately reopen its seat.
+        this.scheduleSave();
+        this.events.emit('op', cloneJson(op), { mine: op.a === this.room.peerId });
+      }
+    };
     for (const x of list) {
-      if (this.log.length >= this.o.maxOps) break;
+      if (this.destroyed || this.log.length >= this.o.maxOps) break;
       if (!this.wellFormed(x) || x.n >= (this.blockedFrom.get(x.a) ?? Infinity)) continue;
       // no honest op can carry a clock or a number beyond the whole log's size: one that does would
       // push every replica's Lamport clock past the safe-integer range and silence everyone after it
@@ -326,10 +354,13 @@ export class Replica<T = unknown> {
           }
           if (!buf.size) this.pending.delete(x.a);
         }
+        this.cacheInactiveBlock(x.a);
         if (emit) this.events.emit('invalid', { author: x.a, n: x.n });
         continue;
       }
-      const op = { a: x.a, n: x.n, l: x.l, at: x.at, op: x.op, sig: x.sig };
+      // Other room listeners (or the journal owner) still hold the received object.
+      const op = { a: x.a, n: x.n, l: x.l, at: x.at, op: cloneJson(x.op), sig: x.sig };
+      this.inactiveBlocks.delete(x.a);
       if (gap) {
         if (!buf) this.pending.set(x.a, (buf = new Map()));
         buf.set(x.n, op);
@@ -338,17 +369,13 @@ export class Replica<T = unknown> {
       }
       // Advance the prefix as we go: even a long journal only needs the gap window for holes.
       if (full) this.evictTail(x.a);
-      this.accept(op);
-      applied++;
-      if (emit) this.events.emit('op', op, { mine: op.a === this.room.peerId });
+      deliver(op);
       if (buf) {
-        for (let next = x.n + 1; buf.has(next); next++) {
+        for (let next = x.n + 1; !this.destroyed && buf.has(next); next++) {
           const pending = buf.get(next)!;
           buf.delete(next);
           this.pendingCount--;
-          this.accept(pending);
-          applied++;
-          if (emit) this.events.emit('op', pending, { mine: pending.a === this.room.peerId });
+          deliver(pending);
         }
         if (!buf.size) this.pending.delete(x.a);
       }
@@ -376,30 +403,71 @@ export class Replica<T = unknown> {
       this.sendBatch(ops.slice(mid), peer);
       return;
     }
+    if (peer) this.offerBatch(peer, ops);
+    else for (const { id } of this.room.getPeers()) this.offerBatch(id, ops);
+  }
+
+  /** A byte-sized batch can still exceed one link's queue. Leave the suffix for the next sync. */
+  private offerBatch(peer: PeerId, ops: Op<T>[]): number {
+    while (ops.length) {
+      if (this.room.send(peer, this.opsMessage(ops), { channel: this.channelName })) return ops.length;
+      ops = ops.slice(0, ops.length >> 1);
+    }
+    return 0;
+  }
+
+  private sendVec(peer?: PeerId, reply?: VersionVector): void {
+    if (this.destroyed) return;
+    const msg: Msg<T> = { v: REPLICA_PROTOCOL, t: 'vec', doc: this.doc, vec: this.vector(), ...(reply ? { reply: true } : {}) };
+    if (!this.room.fits(msg, this.channelName)) {
+      if (reply) {
+        // Request only from authors the peer advertised. Never split into partial requests:
+        // omitted authors would be interpreted as missing in full on every request.
+        const projected: VersionVector = {};
+        for (const [a, n] of Object.entries(reply)) {
+          if (Number.isSafeInteger(n) && n > 0 && this.byAuthor.has(a)) projected[a] = Math.min(msg.vec[a], n);
+        }
+        msg.vec = projected;
+        // At the byte boundary even the reply flag may not fit. The capped counts cannot
+        // advertise anything new to this peer, so they won't elicit another vector.
+        if (!this.room.fits(msg, this.channelName)) delete msg.reply;
+      } else {
+        // Only the periodic broadcast moves the cursor: joins and gaps must not skip ranges.
+        if (!peer && this.log.length) this.replayBatch();
+        return;
+      }
+    }
     if (peer) this.room.send(peer, msg, { channel: this.channelName });
     else this.room.broadcast(msg, { channel: this.channelName });
   }
 
-  private sendVec(peer?: PeerId, reply = false): void {
-    const msg: Msg<T> = { v: REPLICA_PROTOCOL, t: 'vec', doc: this.doc, vec: this.vector(), ...(reply ? { reply } : {}) };
-    if (peer) this.room.send(peer, msg, { channel: this.channelName });
-    else this.room.broadcast(msg, { channel: this.channelName });
+  private replayBatch(): void {
+    let ops = this.log.slice(this.replayCursor, this.replayCursor + MAX_BATCH);
+    while (ops.length && !this.room.fits(this.opsMessage(ops), this.channelName)) ops = ops.slice(0, ops.length >> 1);
+    let step = ops.length;
+    if (step) {
+      for (const { id } of this.room.getPeers()) step = Math.min(step, this.offerBatch(id, ops));
+    }
+    // Never let one full queue or an oversized restored op stall every peer.
+    this.replayCursor = (this.replayCursor + (step || 1)) % this.log.length;
   }
 
   private receive(peer: PeerId, raw: unknown): void {
-    if (!isRecord(raw) || raw.v !== REPLICA_PROTOCOL || raw.doc !== this.doc) return;
+    if (this.destroyed || !isRecord(raw) || raw.v !== REPLICA_PROTOCOL || raw.doc !== this.doc) return;
     if (raw.t === 'ops' && Array.isArray(raw.ops)) {
       const hadGaps = this.hasGaps;
       const applied = this.ingest(raw.ops.slice(0, MAX_BATCH * 4), true);
-      if (applied) {
-        this.scheduleSave();
-        this.events.emit('change');
-      }
+      if (applied && !this.destroyed) this.events.emit('change');
       // Ask immediately on the first gap, then leave retries to the periodic sync. A reply
       // containing only duplicates must not cause another request for the very same ops.
       if (!hadGaps && this.hasGaps) this.sendVec(peer);
     } else if (raw.t === 'vec' && isRecord(raw.vec)) {
       const vec = raw.vec as VersionVector;
+      // Ask first: on this ordered channel the peer must see a projected reply before it
+      // learns about the omitted authors from our ops (or it would send them straight back).
+      if (!raw.reply && Object.entries(vec).some(([a, n]) => Number.isSafeInteger(n) && n > (this.byAuthor.get(a)?.length ?? 0))) {
+        this.sendVec(peer, vec);
+      }
       const missing: Op<T>[] = [];
       for (const [a, list] of this.byAuthor) {
         const n = Number.isSafeInteger(vec[a]) ? Math.max(0, vec[a]) : 0;
@@ -407,11 +475,6 @@ export class Replica<T = unknown> {
       }
       for (let i = 0; i < missing.length; i += MAX_BATCH) {
         this.sendBatch(missing.slice(i, i + MAX_BATCH), peer);
-      }
-      // they hold ops we lack: ask (once; a reply never asks back)
-      if (!raw.reply) {
-        const mine = this.vector();
-        if (Object.entries(vec).some(([a, n]) => Number.isSafeInteger(n) && n > (mine[a] ?? 0))) this.sendVec(peer, true);
       }
     }
   }
@@ -421,11 +484,13 @@ export class Replica<T = unknown> {
   }
 
   destroy(): void {
-    if (this.flushTimer) {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    if (this.flushTimer !== null) {
       this.clock.clearTimeout(this.flushTimer);
       this.flush();
     }
-    if (this.saveTimer) {
+    if (this.saveTimer !== null) {
       this.clock.clearTimeout(this.saveTimer);
       this.saveTimer = null;
       this.journalSeat?.save(this.journal());

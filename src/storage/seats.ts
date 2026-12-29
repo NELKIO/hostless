@@ -11,6 +11,7 @@
  *   stored durably must not be acted upon (a reload would let the player choose again).
  */
 import { Identity } from '../identity.js';
+import { HostlessError } from '../error.js';
 import { isRecord, tryParse } from '../util/stable-json.js';
 import { defaultStorage, SafeStore, type StorageLike } from './kv.js';
 import { defaultLocks, tryLock, type LockManagerLike } from './locks.js';
@@ -19,6 +20,10 @@ export interface SeatOptions {
   app: string;
   room: string;
   role?: string;
+  /** Reject an existing journal written for a different app protocol. */
+  protocol?: string | number;
+  /** Require an existing identity matching this peer ID or invitation prefix. */
+  expectedPeer?: string;
   /** default localStorage; null: volatile only */
   storage?: StorageLike | null;
   /** default navigator.locks; null: no locking available */
@@ -32,6 +37,8 @@ export interface SeatRecord<J = unknown> {
   room: string;
   role: string;
   secret: string;
+  /** Missing on legacy seats; adopted on the next journal write. */
+  protocol?: string | number;
   journal: J | null;
   /** the session reached its end and its result was taken into account */
   settled: boolean;
@@ -58,6 +65,8 @@ export type SaveResult = 'durable' | 'memory';
 const VERSION = 1;
 const prefixOf = (app: string) => `hostless:${app}:seat:`;
 const keyOf = (app: string, room: string, role: string) => `${prefixOf(app)}${room}:${role}`;
+// Keep the existing disk and lock names, but distinguish tuples containing ':' in memory.
+const tupleOf = ({ app, room, role }: Pick<SeatRecord, 'app' | 'room' | 'role'>) => JSON.stringify([app, room, role]);
 
 /**
  * This page's seats that live in memory only, and the seats open here (a seat is never opened twice
@@ -76,18 +85,18 @@ function scopeOf(storage: StorageLike | null): Scope {
   return s;
 }
 
-function validRecord(x: unknown, app: string, room: string, role: string): x is SeatRecord {
+function validRecord(x: unknown): x is SeatRecord {
   return (
     isRecord(x) &&
     x.v === VERSION &&
-    x.app === app &&
-    x.room === room &&
-    x.role === role &&
+    typeof x.app === 'string' &&
+    typeof x.room === 'string' &&
+    typeof x.role === 'string' &&
     Identity.isSecret(x.secret) &&
     typeof x.settled === 'boolean' &&
     isRecord(x.data) &&
-    Number.isSafeInteger(x.createdAt) &&
-    Number.isSafeInteger(x.updatedAt)
+    Number.isFinite(x.createdAt) &&
+    Number.isFinite(x.updatedAt)
   );
 }
 
@@ -95,7 +104,7 @@ export class Seat<J = unknown> {
   readonly identity: Identity;
   private rec: SeatRecord<J>;
   private durableIdentity: boolean;
-  private released = false;
+  private released?: Promise<void>;
   private failing = false;
 
   /** use `openSeat()` */
@@ -153,7 +162,7 @@ export class Seat<J = unknown> {
     };
     if (!this.persist) {
       this.rec = next;
-      this.scope.volatile.set(this.key, next);
+      this.scope.volatile.set(tupleOf(next), next);
       return 'memory';
     }
     this.failing = !this.store.setJson(this.key, next);
@@ -183,20 +192,30 @@ export class Seat<J = unknown> {
     return this.save(this.rec.journal, { data: { ...this.rec.data, ...data } });
   }
 
-  /** Delete the seat (its identity and journal) for good. */
-  remove(): Promise<void> {
-    if (this.released) return Promise.resolve();
-    if (this.durableIdentity) this.store.remove(this.key);
-    else this.scope.volatile.delete(this.key);
-    return this.release();
+  /** Best-effort deletion and release. Use tryRemove() to check whether deletion succeeded. */
+  async remove(): Promise<void> {
+    await this.tryRemove();
+  }
+
+  /** Delete the seat and release its lock. False if already released or deletion failed. */
+  async tryRemove(): Promise<boolean> {
+    if (this.released) {
+      await this.released;
+      return false;
+    }
+    try {
+      return this.durableIdentity ? this.store.remove(this.key) : this.scope.volatile.delete(tupleOf(this.rec));
+    } finally {
+      await this.release();
+    }
   }
 
   /** Let another tab (or a later page) open this seat; resolves once the lock is free. */
   release(): Promise<void> {
-    if (this.released) return Promise.resolve();
-    this.released = true;
+    if (this.released) return this.released;
     this.scope.open.delete(this.key);
-    return this.unlock();
+    this.released = this.unlock();
+    return this.released;
   }
 }
 
@@ -204,58 +223,81 @@ export class Seat<J = unknown> {
  * Open (or create) the seat for `role` in `room`. Resolves to null when another tab holds it.
  */
 export async function openSeat<J = unknown>(opts: SeatOptions): Promise<Seat<J> | null> {
-  const role = opts.role ?? 'player';
-  const key = keyOf(opts.app, opts.room, role);
-  const now = opts.now ?? Date.now;
-  const storage = opts.storage === undefined ? defaultStorage() : opts.storage;
+  const { app, room, role = 'player', now = Date.now, storage = defaultStorage(), protocol, expectedPeer } = opts;
+  const id = { app, room, role };
+  const key = keyOf(app, room, role);
   const scope = scopeOf(storage);
   if (scope.open.has(key)) return null;
-  const store = new SafeStore(storage);
   const lock = await tryLock(opts.locks === undefined ? defaultLocks() : opts.locks, key);
   if (lock.status === 'busy') return null;
+  const unlock = lock.status === 'held' ? lock.release : () => Promise.resolve();
   if (scope.open.has(key)) {
-    if (lock.status === 'held') lock.release();
+    await unlock();
     return null;
   }
-  let persist = lock.status === 'held' && storage !== null;
+  try {
+    return loadSeat<J>(id, key, now, scope, lock.status === 'held' ? storage : null, unlock, protocol, expectedPeer);
+  } catch (error) {
+    await unlock();
+    throw error;
+  }
+}
+
+function loadSeat<J>(
+  id: Pick<SeatRecord, 'app' | 'room' | 'role'>, key: string, now: () => number,
+  scope: Scope, storage: StorageLike | null, unlock: () => Promise<void>, protocol?: string | number, expectedPeer?: string,
+): Seat<J> {
+  const tuple = tupleOf(id);
   let rec: SeatRecord<J> | null = null;
   let durable = false;
-  if (persist) {
+  if (storage) {
     // A failed read is not proof of an empty seat. Never replace a journal we couldn't read.
     let disk: unknown;
     try {
-      const raw = storage!.getItem(key);
+      const raw = storage.getItem(key);
       if (raw !== null) disk = tryParse(raw);
     } catch {
-      persist = false;
+      storage = null;
     }
-    if (validRecord(disk, opts.app, opts.room, role)) {
-      rec = disk as SeatRecord<J>;
-      durable = true;
+    if (validRecord(disk)) {
+      if (tupleOf(disk) !== tuple) storage = null; // Another tuple owns this disk key.
+      else {
+        rec = disk as SeatRecord<J>;
+        durable = true;
+      }
     }
   }
   if (!rec) {
-    const mem = scope.volatile.get(key);
-    if (mem && validRecord(mem, opts.app, opts.room, role)) rec = mem as SeatRecord<J>;
+    const mem = scope.volatile.get(tuple);
+    if (validRecord(mem) && tupleOf(mem) === tuple) rec = mem as SeatRecord<J>;
+  }
+  if (expectedPeer && (!rec || !Identity.fromSecret(rec.secret).peerId.startsWith(expectedPeer.toLowerCase()))) {
+    throw new HostlessError('host-mismatch', 'cannot resume the host named in the invitation');
+  }
+  if (rec && rec.journal !== null && protocol !== undefined && rec.protocol !== undefined && rec.protocol !== protocol) {
+    throw new HostlessError('protocol-mismatch', 'this saved session uses a different app protocol');
   }
   if (!rec) {
     const t = now();
-    rec = { v: VERSION, app: opts.app, room: opts.room, role, secret: Identity.generate().exportSecret(), journal: null, settled: false, data: {}, createdAt: t, updatedAt: t };
+    rec = { v: VERSION, ...id, secret: Identity.generate().exportSecret(), journal: null, settled: false, data: {}, createdAt: t, updatedAt: t };
   }
-  if (persist && !durable) durable = store.setJson(key, rec);
-  if (durable) scope.volatile.delete(key);
-  else scope.volatile.set(key, rec);
+  if (protocol !== undefined) rec = { ...rec, protocol };
+  const store = new SafeStore(storage);
+  if (storage && !durable) durable = store.setJson(key, rec);
+  const seat = new Seat<J>(key, rec, store, durable, durable, unlock, now, scope);
+  if (durable) scope.volatile.delete(tuple);
+  else scope.volatile.set(tuple, rec);
   scope.open.add(key);
-  return new Seat<J>(key, rec, store, persist && durable, durable, lock.status === 'held' ? lock.release : () => Promise.resolve(), now, scope);
+  return seat;
 }
 
 function seatSnapshots(app: string, store: SafeStore, scope: Scope) {
   const out = new Map<string, { key: string; rec: SeatRecord; raw: string | null }>();
   const add = (key: string, x: unknown, raw: string | null) => {
-    if (!isRecord(x) || typeof x.room !== 'string' || typeof x.role !== 'string') return;
-    if (validRecord(x, app, x.room, x.role)) out.set(key, { key, rec: x, raw });
+    if (!validRecord(x) || x.app !== app || keyOf(app, x.room, x.role) !== key) return;
+    out.set(tupleOf(x), { key, rec: x, raw });
   };
-  for (const [key, rec] of scope.volatile) if (key.startsWith(prefixOf(app))) add(key, rec, null);
+  for (const rec of scope.volatile.values()) if (rec.app === app) add(keyOf(app, rec.room, rec.role), rec, null);
   for (const key of store.keys(prefixOf(app))) {
     const raw = store.get(key);
     if (raw !== null) add(key, tryParse(raw), raw);
@@ -309,7 +351,8 @@ export async function pruneSeats(
     // A seat can change between listing and locking, even with the same timestamp.
     // Volatile writes replace the record; durable writes replace its serialized value.
     if (raw === null) {
-      if (scope.volatile.get(key) === rec && scope.volatile.delete(key)) removed.push(rec.room);
+      const tuple = tupleOf(rec);
+      if (scope.volatile.get(tuple) === rec && scope.volatile.delete(tuple)) removed.push(rec.room);
       continue;
     }
     const lock = await tryLock(locks === undefined ? defaultLocks() : locks, key);

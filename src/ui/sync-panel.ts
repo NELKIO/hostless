@@ -14,17 +14,23 @@ import { HostlessElement, copyText, el, pageBase, pageHref, report, safe, type S
 
 const STATES: readonly SyncState[] = ['off', 'syncing', 'ok', 'offline', 'unreadable', 'outdated', 'error', 'paused'];
 
+// Structural adapters with the original single-argument link and no-argument unlink still fit.
+interface PanelSync extends SyncLike {
+  link(key: string, expectedKey?: string | null): ReturnType<SyncLike['link']>;
+  unlink(expectedKey?: string | null): ReturnType<SyncLike['unlink']>;
+}
+
 let counter = 0;
 
 export class HostlessSync extends HostlessElement {
-  private _sync: SyncLike | null = null;
+  private _sync: PanelSync | null = null;
   private offSync: Unsubscribe | null = null;
   private entering = false;
-  private confirming = false;
-  private unlinkFailed = false;
-  private busy = false;
-  private keyError = '';
-  private notice = '';
+  private confirming: string | null = null;
+  private failedUnlink: { key: string | null } | null = null;
+  private linking: symbol | null = null;
+  private keyError: StringKey | '' = '';
+  private notice: { key: string; message: 'copied' | 'copyFailed' } | null = null;
   private started = false;
   private keyInput: HTMLInputElement | null = null;
   private readonly uid = `hl-sync-${++counter}`;
@@ -38,11 +44,16 @@ export class HostlessSync extends HostlessElement {
     if (next === this._sync) return;
     this.offSync?.();
     this.offSync = null;
+    if (this._sync) {
+      this.entering = false;
+      if (this.keyInput) this.keyInput.value = '';
+    }
     this._sync = next;
-    this.unlinkFailed = false;
-    this.confirming = false;
+    this.linking = null;
+    this.failedUnlink = null;
+    this.confirming = null;
     this.keyError = '';
-    this.notice = '';
+    this.notice = null;
     if (this.connected) this.subscribe();
     this.refresh();
   }
@@ -129,28 +140,35 @@ export class HostlessSync extends HostlessElement {
   /** Link with a key or `#sync=` link typed by the user (the "Enter key" form). */
   async linkWith(text: string = this.input().value): Promise<boolean> {
     const sync = this._sync;
-    if (!sync || this.busy) return false;
-    const raw = String(text ?? '').trim();
-    const key = raw ? parseSyncKey(raw) : null;
-    if (!key) {
-      this.keyError = this.t(raw ? 'badKey' : 'emptyKey');
+    if (!sync || this.linking || this.failedUnlink) return false;
+    // The form may still look unlinked after another tab has installed a key.
+    if (this.currentKey()) {
       this.refresh();
       return false;
     }
-    this.busy = true;
+    const raw = String(text ?? '').trim();
+    const key = raw ? parseSyncKey(raw) : null;
+    if (!key) {
+      this.keyError = raw ? 'badKey' : 'emptyKey';
+      this.refresh();
+      return false;
+    }
+    const attempt = Symbol();
+    this.linking = attempt;
     this.keyError = '';
     this.refresh();
     let ok = false;
     try {
-      const result = await sync.link(key);
+      const result = await sync.link(key, null);
       ok = !!result?.ok;
-      if (!ok) this.keyError = this.t(result?.reason === 'bad-key' ? 'badKey' : result?.reason === 'storage' ? 'storageFail' : 'linkFailed');
+      if (this.linking !== attempt) return ok;
+      if (!ok) this.keyError = result?.reason === 'bad-key' ? 'badKey' : result?.reason === 'storage' ? 'storageFail' : 'linkFailed';
     } catch (error) {
       report(error);
-      this.keyError = this.t('linkFailed');
-    } finally {
-      this.busy = false;
+      if (this.linking !== attempt) return false;
+      this.keyError = 'linkFailed';
     }
+    this.linking = null;
     if (ok) {
       this.entering = false;
       this.input().value = '';
@@ -161,12 +179,16 @@ export class HostlessSync extends HostlessElement {
 
   /** Unlink this device right away (the confirmed "Unlink" button). */
   unlink(): void {
-    this.confirming = false;
-    this.notice = '';
+    this.entering = false;
+    if (this.keyInput) this.keyInput.value = '';
+    const target = this.failedUnlink ?? { key: this.confirming ?? this.currentKey() };
+    this.confirming = null;
+    this.linking = null;
+    this.notice = null;
     try {
-      this.unlinkFailed = this._sync?.unlink() === false;
+      this.failedUnlink = this._sync?.unlink(target.key) === false ? target : null;
     } catch (error) {
-      this.unlinkFailed = true;
+      this.failedUnlink = target;
       report(error);
     }
     this.refresh();
@@ -183,9 +205,11 @@ export class HostlessSync extends HostlessElement {
     this.refresh();
   }
 
-  private async copy(link: string): Promise<void> {
+  private async copy(link: string, key: string): Promise<void> {
+    if (this.currentKey() !== key) return this.refresh();
     const ok = await copyText(link);
-    this.notice = this.t(ok ? 'copied' : 'copyFailed');
+    if (this.currentKey() !== key) return;
+    this.notice = { key, message: ok ? 'copied' : 'copyFailed' };
     this.refresh();
   }
 
@@ -200,7 +224,7 @@ export class HostlessSync extends HostlessElement {
         el(
           'div',
           { class: 'row' },
-          this.button('linkDevices', 'link-new', () => this.linkNew(), 'primary', this.busy || !this._sync),
+          this.button('linkDevices', 'link-new', () => this.linkNew(), 'primary', !!this.linking || !this._sync),
           this.button('enterKey', 'enter-key', () => {
             this.entering = true;
             this.refresh();
@@ -208,7 +232,7 @@ export class HostlessSync extends HostlessElement {
           }, '', !this._sync),
         ),
       );
-      if (this.keyError) parts.push(el('p', { class: 'error', text: this.keyError, attrs: { role: 'alert' } }));
+      if (this.keyError) parts.push(el('p', { class: 'error', text: this.t(this.keyError), attrs: { role: 'alert' } }));
       return parts;
     }
     const input = this.input();
@@ -235,14 +259,15 @@ export class HostlessSync extends HostlessElement {
         el(
           'div',
           { class: 'row' },
-          el('button', { class: 'primary', text: this.t('submitKey'), attrs: { type: 'submit', 'data-action': 'submit-key', 'data-focus': 'submit-key', disabled: this.busy || !this._sync } }),
+          el('button', { class: 'primary', text: this.t('submitKey'), attrs: { type: 'submit', 'data-action': 'submit-key', 'data-focus': 'submit-key', disabled: !!this.linking || !this._sync } }),
           this.button('cancel', 'cancel-key', () => {
             this.entering = false;
+            input.value = '';
             this.keyError = '';
             this.refresh();
           }),
         ),
-        el('p', { class: 'error', text: this.keyError, attrs: { id: errorId, role: 'alert' } }),
+        el('p', { class: 'error', text: this.keyError && this.t(this.keyError), attrs: { id: errorId, role: 'alert' } }),
       ),
     );
     return parts;
@@ -259,14 +284,24 @@ export class HostlessSync extends HostlessElement {
         el('p', { class: 'muted', text: this.t('keyHint') }),
       ),
     ];
+    if (this.notice?.message === 'copyFailed') {
+      parts.push(el('input', {
+        attrs: { type: 'text', readonly: true, value: link, 'aria-label': this.t('linkField'), 'data-focus': 'sync-link' },
+        on: { focus: (e) => (e.target as HTMLInputElement).select() },
+      }));
+    }
     if (this.confirming) {
       parts.push(
         el(
           'div',
           { class: 'stack', attrs: { role: 'group', 'data-confirm': '' } },
           el('p', { text: this.t('unlinkConfirm') }),
-          el('div', { class: 'row' }, this.button('unlink', 'confirm-unlink', () => this.unlink(), 'danger'), this.button('cancel', 'cancel-unlink', () => {
-            this.confirming = false;
+          el('div', { class: 'row' }, this.button('unlink', 'confirm-unlink', () => {
+            // Another tab can replace the saved key without notifying this panel.
+            if (this.currentKey() === key) this.unlink();
+            else this.refresh();
+          }, 'danger'), this.button('cancel', 'cancel-unlink', () => {
+            this.confirming = null;
             this.refresh();
           })),
         ),
@@ -276,10 +311,10 @@ export class HostlessSync extends HostlessElement {
         el(
           'div',
           { class: 'row' },
-          this.button('copyLink', 'copy', () => this.copy(link), 'primary'),
+          this.button('copyLink', 'copy', () => this.copy(link, key), 'primary'),
           this.button('syncNow', 'sync-now', () => this.syncNow(), '', status.state === 'syncing'),
           this.button('unlink', 'unlink', () => {
-            this.confirming = true;
+            this.confirming = key;
             this.refresh();
           }),
         ),
@@ -291,18 +326,25 @@ export class HostlessSync extends HostlessElement {
   protected render(): void {
     const status = this.currentStatus();
     const key = this.currentKey();
-    if (!key) this.confirming = false;
+    if (key !== this.confirming) this.confirming = null;
+    if (key !== this.notice?.key) this.notice = null;
     const cls = status.state === 'ok' ? 'is-ok' : status.state === 'syncing' || status.state === 'paused' ? 'is-warn' : status.state === 'off' ? 'muted' : 'is-bad';
     const head = el(
       'p',
       { attrs: { role: 'status', 'aria-live': 'polite', 'data-state': status.state } },
       el('span', { class: `badge ${cls}` }, el('span', { class: 'dot', attrs: { 'aria-hidden': 'true' } }), this.statusText(status)),
     );
-    const body = this.unlinkFailed ? [
+    if (key && key !== this.failedUnlink?.key) this.failedUnlink = null;
+    const retry = this.failedUnlink;
+    const body = retry ? [
       el('p', { class: 'error', text: this.t('unlinkFailed'), attrs: { role: 'alert' } }),
-      this.button('unlink', 'retry-unlink', () => this.unlink(), 'danger'),
+      this.button('unlink', 'retry-unlink', () => {
+        const current = this.currentKey();
+        if (retry === this.failedUnlink && (!current || current === retry.key)) this.unlink();
+        else this.refresh();
+      }, 'danger'),
     ] : key ? this.linkedView(key, status) : this.unlinkedView();
-    const notice = el('p', { class: 'muted', text: this.notice, attrs: { 'aria-live': 'polite', 'data-notice': '' } });
+    const notice = el('p', { class: 'muted', text: this.notice ? this.t(this.notice.message) : '', attrs: { 'aria-live': 'polite', 'data-notice': '' } });
     this.mount(el('div', { class: 'card', attrs: { part: 'card' } }, head, ...body, notice));
   }
 }

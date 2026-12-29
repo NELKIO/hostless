@@ -1,4 +1,4 @@
-import { createDeviceSync, createPublicStats, deviceId, ledger, type Ledger } from '../src/index.js';
+import { createDeviceSync, createPublicStats, defaultLocks, deviceId, ledger, type Ledger } from '../src/index.js';
 import { defineHostlessElements } from '../src/ui/index.js';
 import { $, expose, storageRelays } from './common.js';
 
@@ -10,13 +10,27 @@ interface Save {
   ledger: Ledger;
 }
 
+function validSave(save: Save): boolean {
+  const entries = save?.ledger;
+  return !!entries && typeof entries === 'object' && !Array.isArray(entries) &&
+    Object.values(entries).every(entry => typeof entry?.clicks === 'number' && Number.isSafeInteger(entry.clicks) && entry.clicks >= 0);
+}
+
 const clicks = (save: Save) => Number(ledger.total(save.ledger).clicks ?? 0);
 let current: Save = { ledger: {} };
 const read = () => current;
 const button = $('#click') as HTMLButtonElement;
 button.disabled = true;
-const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(KEY) : null;
-if (!navigator.locks || !channel) $('#warning').textContent = 'Limited tab coordination. Use the clicker in one tab only.';
+let channel: BroadcastChannel | null = null;
+try {
+  if (typeof BroadcastChannel === 'function') channel = new BroadcastChannel(KEY);
+} catch {
+  // Some browser privacy settings expose the constructor but deny access.
+}
+function warnSingleTab() {
+  $('#warning').textContent = 'Limited tab coordination. Use the clicker in one tab only.';
+}
+if (!defaultLocks() || !channel) warnSingleTab();
 
 // A Web Lock alone cannot make another renderer's localStorage cache current. Serialize
 // reads and writes in IndexedDB; import the original localStorage save on first use.
@@ -40,7 +54,9 @@ async function updateAtomic(change: (save: Save) => Save) {
     request.onsuccess = () => {
       try {
         const saved: Save = request.result ?? JSON.parse(localStorage.getItem(KEY) ?? '{"ledger":{}}');
+        if (!validSave(saved)) throw new Error('Invalid clicker progress');
         next = change(saved);
+        if (!validSave(next)) throw new Error('Invalid clicker update');
         store.put(next, KEY);
       } catch (error) {
         tx.abort();
@@ -49,13 +65,20 @@ async function updateAtomic(change: (save: Save) => Save) {
     };
     tx.oncomplete = () => {
       current = { ledger: ledger.merge(current.ledger, next.ledger) };
-      channel?.postMessage(next);
+      try {
+        channel?.postMessage(next);
+      } catch {
+        // The transaction already committed. A notification failure is not a failed save.
+        channel = null;
+        warnSingleTab();
+      }
       resolve();
     };
   });
 }
 const write = (next: Save) => updateAtomic((save) => ({ ledger: ledger.merge(save.ledger, next.ledger) }));
 channel?.addEventListener('message', ({ data }) => {
+  if (!validSave(data)) return;
   current = { ledger: ledger.merge(current.ledger, data.ledger) };
   render();
 });
@@ -102,6 +125,7 @@ async function world() {
   }
 }
 $('#refresh').addEventListener('click', () => void world());
+void world();
 
 try {
   await updateAtomic((save) => save);
@@ -111,7 +135,6 @@ try {
   button.disabled = false;
   void sync.start();
   render();
-  void world();
 } catch {
   $('#error').textContent = 'Could not load progress. Check browser storage.';
 }

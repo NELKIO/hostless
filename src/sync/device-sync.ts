@@ -117,7 +117,7 @@ export interface DeviceSyncOptions<D> {
   store: SyncStore<D>;
   /** join of the local document with remote ones; must be commutative, associative, idempotent */
   merge(local: D, remotes: D[]): D;
-  /** the format version this build writes (newer remote versions are never overwritten) */
+  /** Positive safe integer this build writes (newer remote versions are never overwritten). */
   version?: number;
   /** stored where? default localStorage under `hostless:<app>:sync` */
   keyStorage?: StorageLike | null;
@@ -156,8 +156,9 @@ export class DeviceSync<D> {
   private latestCreated = 0;
   private account: { key: string; acc: SyncAccount } | null = null;
   private generation = 0;
-  private unlinkFailed = false;
-  private written: string | null = null;
+  private failedUnlink: { key: string | null | undefined } | null = null;
+  private stopped = false;
+  private written: { key: string; text: string } | null = null;
   private offs: Array<() => void> = [];
   private version: number;
   private doc: DeviceSyncOptions<D>['document'];
@@ -175,8 +176,11 @@ export class DeviceSync<D> {
   private listen(): void {
     if (this.offs.length) return;
     const unsub = this.o.store.subscribe?.(() => {
-      if (!this.key) return;
-      if (this.written !== null && stableJson(this.o.store.read()) === this.written) return;
+      const key = this.key;
+      if (!key) return;
+      // A store may notify in a later task, even for an unchanged atomic commit.
+      if (this.written?.key === key && stableJson(this.o.store.read()) === this.written.text) return;
+      this.written = null;
       this.schedule();
     });
     if (unsub) this.offs.push(unsub);
@@ -196,9 +200,17 @@ export class DeviceSync<D> {
 
   /** the linked key, or null */
   get key(): string | null {
-    if (this.unlinkFailed) return null;
-    const k = this.keys.get(this.keyName);
-    return k && parseSyncKey(k) ? k : null;
+    if (this.failedUnlink) return null;
+    return this.readKey() ?? null;
+  }
+
+  /** A failed read (undefined) is not evidence that the account is unlinked. */
+  private readKey(): string | null | undefined {
+    try {
+      return parseSyncKey(this.keys.storage?.getItem(this.keyName));
+    } catch {
+      return undefined;
+    }
   }
 
   /** a fresh key to link a first device with */
@@ -221,6 +233,7 @@ export class DeviceSync<D> {
 
   /** Start periodic syncs (and sync now if linked). */
   start(): Promise<SyncStatus> {
+    this.stopped = false;
     this.listen();
     if (this.ticker) this.clock.clearInterval(this.ticker);
     this.ticker = this.clock.setInterval(() => {
@@ -230,6 +243,7 @@ export class DeviceSync<D> {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) this.clock.clearTimeout(this.timer);
     if (this.ticker) this.clock.clearInterval(this.ticker);
     this.timer = this.ticker = null;
@@ -237,25 +251,38 @@ export class DeviceSync<D> {
     this.offs = [];
   }
 
-  /** Link this device to `keyText` (a key or a `#sync=` link) and merge at once. */
-  async link(keyText: string): Promise<{ ok: boolean; reason?: string; status?: SyncStatus }> {
+  /** Link and merge at once. Pass expectedKey (null for unlinked) to reject stale controls. */
+  async link(keyText: string, expectedKey?: string | null): Promise<{ ok: boolean; reason?: string; status?: SyncStatus }> {
     const key = parseSyncKey(keyText);
     if (!key) return { ok: false, reason: 'bad-key' };
+    const saved = this.readKey();
+    if (saved === undefined) return { ok: false, reason: 'storage' };
+    if (expectedKey !== undefined && saved !== expectedKey) return { ok: false, reason: 'key-changed' };
     if (!this.keys.set(this.keyName, key)) return { ok: false, reason: 'storage' };
     this.generation++;
-    this.unlinkFailed = false;
+    this.failedUnlink = null;
+    this.written = null;
     return { ok: true, status: await this.syncNow() };
   }
 
-  /** Stop syncing immediately. If false, retry to remove the stored key before reloading. */
-  unlink(): boolean {
+  /** Remove only the expected key if supplied. If false, retry removal before reloading. */
+  unlink(expectedKey?: string | null): boolean {
     if (this.timer) this.clock.clearTimeout(this.timer);
     this.timer = null;
     this.generation++;
     this.account = null;
-    const removed = this.keys.remove(this.keyName);
-    this.unlinkFailed = !removed;
-    this.set({ state: removed ? 'off' : 'error', at: null, relays: 0, error: removed ? null : 'hostless: could not remove sync key' });
+    this.written = null;
+    const saved = this.readKey();
+    const target = this.failedUnlink ?? { key: expectedKey === undefined ? saved : expectedKey };
+    // Retry only the original removal. An unreadable initial key also needs fresh confirmation.
+    const removed = saved !== undefined && (saved !== target.key || this.keys.remove(this.keyName));
+    this.failedUnlink = removed ? null : target;
+    if (saved && saved !== target.key) {
+      this.set({ state: 'syncing', at: null, relays: 0, error: null });
+      void this.syncNow();
+    } else {
+      this.set({ state: removed ? 'off' : 'error', at: null, relays: 0, error: removed ? null : 'hostless: could not remove sync key' });
+    }
     return removed;
   }
 
@@ -286,25 +313,35 @@ export class DeviceSync<D> {
   }
 
   private async run(generation: number): Promise<SyncStatus> {
-    if (generation !== this.generation || this.unlinkFailed) return this._status;
-    const key = this.key;
-    if (!key) {
-      this.set({ state: 'off' });
+    if (generation !== this.generation || this.failedUnlink) return this._status;
+    const key = this.readKey();
+    const unavailable = (saved: null | undefined) => {
+      if (saved === undefined) this.set({ state: 'error', error: 'hostless: could not read sync key', relays: 0 });
+      else this.set({ state: 'off', at: null, error: null, relays: 0 });
+    };
+    if (key == null) {
+      unavailable(key);
       return this._status;
     }
-    if (this.o.paused?.()) {
-      this.schedule(3000);
-      this.set({ state: 'paused', error: null });
-      return this._status;
-    }
+    let invalidated = false;
     const current = () => {
-      if (generation !== this.generation) return false;
-      if (key === this.key) return true;
-      this.set({ state: 'off' }); // another tab changed the stored key
+      if (invalidated || generation !== this.generation) return false;
+      const saved = this.readKey();
+      if (key === saved) return true;
+      // Once a transaction is skipped it cannot later be treated as committed.
+      invalidated = true;
+      if (saved == null) unavailable(saved);
+      else void this.syncNow(); // The replacement account is linked; queue it behind this run.
       return false;
     };
-    this.set({ state: 'syncing', error: null });
     try {
+      if (!Number.isSafeInteger(this.version) || this.version < 1) throw new Error('hostless: invalid sync document version');
+      if (this.o.paused?.()) {
+        if (!this.stopped) this.schedule(3000);
+        this.set({ state: 'paused', error: null });
+        return this._status;
+      }
+      this.set({ state: 'syncing', error: null });
       if (!current()) return this._status;
       const acc = this.accountFor(key);
       const relays = this.o.relays ?? DEFAULT_STORAGE_RELAYS;
@@ -342,31 +379,37 @@ export class DeviceSync<D> {
         const text = stableJson(doc);
         return { doc, text, changed: text !== stableJson(local) };
       };
-      let merged = merge(store.read());
-      if (merged.changed) {
-        try {
-          let saved: boolean | void;
-          if (store.updateAtomic) {
-            saved = await store.updateAtomic((latest) => {
-              if (!current()) return latest;
-              merged = merge(latest);
-              this.written = merged.text;
-              return merged.doc;
-            });
-          } else {
-            this.written = merged.text;
+      // A cached read can match the relay while a different tab has newer progress.
+      let merged: ReturnType<typeof merge> | undefined;
+      try {
+        let saved: boolean | void = true;
+        if (store.updateAtomic) {
+          saved = await store.updateAtomic((latest) => {
+            if (!current()) return latest;
+            merged = merge(latest);
+            this.written = { key, text: merged.text };
+            return merged.doc;
+          });
+        } else {
+          merged = merge(store.read());
+          if (merged.changed) {
+            this.written = { key, text: merged.text };
             saved = await store.write(merged.doc);
           }
-          if (saved === false) throw new Error('hostless: could not save merged document');
-        } finally {
-          this.written = null;
         }
-        if (!current()) return this._status;
-        if (merged.changed) this.events.emit('merged');
+        if (saved === false || !merged) throw new Error('hostless: could not save merged document');
+      } catch (error) {
+        this.written = null;
+        throw error;
       }
       if (!current()) return this._status;
-      const envelope: SyncedDoc<D> = { v: this.version, doc: merged.doc };
-      const holding = new Set(opened.filter((o) => reachable.includes(o.url) && o.doc.v === this.version && stableJson(o.doc.doc) === merged.text).map((o) => o.url));
+      if (merged.changed) {
+        this.events.emit('merged');
+        if (!current()) return this._status;
+      }
+      const { doc, text } = merged;
+      const envelope: SyncedDoc<D> = { v: this.version, doc };
+      const holding = new Set(opened.filter((o) => reachable.includes(o.url) && o.doc.v === this.version && stableJson(o.doc.doc) === text).map((o) => o.url));
       const target = Math.min(this.o.holdTarget ?? 3, reachable.length);
       if (holding.size < target) {
         const nowS = Math.floor(this.clock.now() / 1000);

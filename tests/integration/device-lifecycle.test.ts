@@ -5,7 +5,7 @@ import { accountOf, DeviceSync, openDoc, sealDoc, type SyncStore } from '../../s
 import { FakeNostrNetwork } from '../../src/testing/fake-nostr-relay.js';
 import { ManualClock } from '../../src/util/timers.js';
 
-function device(relayCount = 1, clockOffsetMs = 0) {
+function device(relayCount = 1, clockOffsetMs = 0, version = 1, notificationDelay = 0) {
   const clock = new ManualClock();
   const net = new FakeNostrNetwork(clock);
   const relays = Array.from({ length: relayCount }, (_, i) => net.add(`wss://r${i}.test`));
@@ -19,13 +19,16 @@ function device(relayCount = 1, clockOffsetMs = 0) {
     read: () => doc,
     write(next) {
       doc = next;
-      for (const listener of listeners) listener();
+      for (const listener of listeners) {
+        if (notificationDelay) clock.setTimeout(listener, notificationDelay);
+        else listener();
+      }
     },
     subscribe: (f) => (listeners.add(f), () => listeners.delete(f)),
   };
   const flags = { paused: false };
   const sync = new DeviceSync({
-    app: 'game', store, keyStorage: storage, document, relays: net.urls, ws: net.ws,
+    app: 'game', version, store, keyStorage: storage, document, relays: net.urls, ws: net.ws,
     clock: clockOffsetMs ? new ManualClock(clock.now() + clockOffsetMs) : clock,
     paused: () => flags.paused, debounceMs: 50,
     merge: (local, remotes) => remotes.reduce(ledger.merge, local),
@@ -43,6 +46,45 @@ function device(relayCount = 1, clockOffsetMs = 0) {
 }
 
 describe('device merge persistence', () => {
+  it('reports an error instead of publishing when the transaction never runs its callback', async () => {
+    const { sync, store, key, seed, finish, relays } = device();
+    store.write({ phone: { xp: 2 } });
+    seed({ laptop: { xp: 10 } });
+    store.updateAtomic = () => {};
+    await finish(sync.link(key));
+    expect(sync.status.state).toBe('error');
+    expect(relays[0].stats.events).toBe(0);
+  });
+
+  it('uses the atomic snapshot even when the cached read needs no merge', async () => {
+    const { sync, store, key, seed, finish, account, relays } = device();
+    const cached = { laptop: { xp: 10 } };
+    store.write(cached);
+    seed(cached);
+    const latest = { laptop: { xp: 11 } };
+    store.updateAtomic = (change) => store.write(change(latest));
+    await finish(sync.link(key));
+    expect(openDoc(account, relays[0].stored[0])).toEqual({ doc: { v: 1, doc: latest } });
+  });
+
+  it('never publishes a skipped atomic merge if a key read fails only during the transaction', async () => {
+    const { sync, store, key, storage, seed, finish, relays, states } = device();
+    store.write({ phone: { xp: 2 } });
+    seed({ laptop: { xp: 10 } });
+    let merges = 0;
+    sync.events.on('merged', () => merges++);
+    store.updateAtomic = (change) => {
+      storage.failReads = true;
+      const next = change(store.read());
+      storage.failReads = false;
+      return store.write(next);
+    };
+    await finish(sync.link(key));
+    expect(relays[0].stats.events).toBe(0);
+    expect(merges).toBe(0);
+    expect(states).toEqual(['syncing', 'error']);
+  });
+
   it.each(['sync', 'async'])('does not report a merge after write returns false (%s); recovers on retry', async (mode) => {
     const { sync, store, key, seed, finish, states } = device();
     seed({ laptop: { xp: 10 } });
@@ -60,6 +102,20 @@ describe('device merge persistence', () => {
     expect(sync.status.state).toBe('ok');
     expect(merges).toBe(1);
     expect(store.read()).toEqual({ laptop: { xp: 10 } });
+  });
+
+  it('ignores delayed notifications of atomic commits but still syncs the next local edit', async () => {
+    const { sync, store, key, clock, states, seed } = device(1, 0, 1, 15);
+    seed({ laptop: { xp: 10 } });
+    store.updateAtomic = (change) => store.write(change(store.read()));
+    const linked = sync.link(key);
+    await clock.advanceAsync(300);
+    await linked;
+    expect(store.read()).toEqual({ laptop: { xp: 10 } });
+    expect(states).toEqual(['syncing', 'ok']);
+    store.write({ laptop: { xp: 11 } });
+    await clock.advanceAsync(300);
+    expect(states).toEqual(['syncing', 'ok', 'syncing', 'ok']);
   });
 
   it('does not suppress a matching local edit after a failed write', async () => {
@@ -96,6 +152,101 @@ describe('device merge persistence', () => {
 });
 
 describe('device sync lifecycle', () => {
+  it('does not replace the linked account when storage reads fail', async () => {
+    const { sync, storage, key, finish } = device();
+    await finish(sync.link(key));
+    storage.failReads = true;
+    expect(await sync.link(DeviceSync.newKey())).toEqual({ ok: false, reason: 'storage' });
+    expect((await sync.syncNow()).state).toBe('error');
+    storage.failReads = false;
+    expect(sync.key).toBe(key);
+  });
+
+  it('derives the same account from a formatted key read from storage', async () => {
+    const { sync, storage, key, finish, seed, store } = device();
+    seed({ laptop: { xp: 10 } });
+    storage.setItem('hostless:game:sync', `#sync=${key.toLowerCase()}`);
+    await finish(sync.syncNow());
+    expect(sync.key).toBe(key);
+    expect(store.read()).toEqual({ laptop: { xp: 10 } });
+  });
+
+  it('does not install a paused retry after stop races with start', async () => {
+    const { sync, flags, clock, key, finish, relays } = device();
+    await finish(sync.link(key));
+    const before = relays[0].stats.connections;
+    flags.paused = true;
+    const pending = sync.start();
+    sync.stop();
+    await pending;
+    flags.paused = false;
+    await clock.advanceAsync(3050);
+    expect(relays[0].stats.connections).toBe(before);
+  });
+
+  it('recovers after the pause check throws during a queued sync', async () => {
+    const { sync, flags, key, finish } = device();
+    let fail = true;
+    Object.defineProperty(flags, 'paused', { get() {
+      if (fail) {
+        fail = false;
+        throw new Error('cannot read match state');
+      }
+      return false;
+    } });
+    const first = sync.link(key);
+    const queued = sync.syncNow();
+    const [linked, retried] = await finish(Promise.all([first, queued]));
+    expect(linked.status?.state).toBe('error');
+    expect(retried.state).toBe('ok');
+  });
+
+  it('queues a sync for a replacement key instead of reporting off during the first query', async () => {
+    const { sync, key, clock, storage, seed, store, states, relays, finish } = device();
+    seed({ previous: { xp: 10 } });
+    const replacement = DeviceSync.newKey();
+    const account = accountOf('game', replacement);
+    const doc = { current: { xp: 2 } };
+    relays[0].stored.push(sealDoc(account, { v: 1, doc }, Math.floor(clock.now() / 1000) - 60));
+    storage.setItem('hostless:game:sync', key);
+    const pending = sync.start();
+    await clock.advanceAsync(2);
+    storage.setItem('hostless:game:sync', replacement);
+    expect((await finish(pending)).state).not.toBe('off');
+    expect(states).not.toContain('off');
+    expect(sync.status.state).toBe('ok');
+    expect(store.read()).toEqual(doc);
+    expect(sync.key).toBe(replacement);
+    sync.stop();
+  });
+
+  it('checks the expected account at the storage boundary while preserving explicit replacement', async () => {
+    const { sync, key, storage, finish } = device();
+    const replacement = DeviceSync.newKey();
+    await finish(sync.link(key, null));
+    expect(await sync.link(replacement, null)).toEqual({ ok: false, reason: 'key-changed' });
+    expect(sync.key).toBe(key);
+    await finish(sync.link(replacement));
+    expect(sync.unlink(key)).toBe(true);
+    expect(sync.key).toBe(replacement);
+    expect(storage.length).toBe(1);
+    await finish(sync.syncNow());
+    expect(sync.unlink(replacement)).toBe(true);
+    expect(storage.length).toBe(0);
+  });
+
+  it('requires a new unlink after a failed initial read leaves the removal target unknown', async () => {
+    const { sync, key, storage, finish } = device();
+    await finish(sync.link(key));
+    storage.failReads = true;
+    expect(sync.unlink()).toBe(false);
+    storage.failReads = false;
+    sync.unlink();
+    expect(sync.key).toBe(key);
+    expect(sync.unlink()).toBe(true);
+    expect(storage.length).toBe(0);
+  });
+
   it('stays disabled after failed durable unlink until removal is retried', async () => {
     const { sync, storage, key, clock, relays, finish } = device();
     await sync.start();
@@ -200,6 +351,13 @@ describe('device sync lifecycle', () => {
 });
 
 describe('device sync replication', () => {
+  it('does not publish an invalid format version that would block future syncs', async () => {
+    const { sync, key, finish, relays } = device(1, 0, 1.5);
+    await finish(sync.link(key));
+    expect(relays[0].stats.events).toBe(0);
+    expect(sync.status.state).toBe('error');
+  });
+
   it('replicates to a reachable relay when the only holder disconnects before EOSE', async () => {
     const { sync, key, seed, relays, clock, finish } = device(2);
     seed({ laptop: { xp: 10 } });

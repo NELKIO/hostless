@@ -7,14 +7,14 @@
  *   sync      DeviceSync, crdt helpers, PublicStats
  *   diag      checkNetwork, netlog
  */
-export { joinRoom, resolvePaths, createTurnMatch, createReplica, createHostAuthority, HostlessError, DEFAULT_PATHS } from './connect.js';
-export type { ConnectOptions, PathName, PathSpec, SessionOptions, Hosted, TurnMatchSetup, ReplicaSetup, AuthoritySetup } from './connect.js';
+export { joinRoom, resolvePaths, savedRole, createTurnMatch, createReplica, createHostAuthority, HostlessError, DEFAULT_PATHS } from './connect.js';
+export type { ConnectOptions, PathName, PathSpec, SavedRoleOptions, SessionOptions, Hosted, TurnMatchSetup, ReplicaSetup, AuthoritySetup } from './connect.js';
 
 export { Room, joinRoom as joinRoomWith } from './room/room.js';
 export type { JoinOptions, PeerInfo, RoomEvents, RoomMessage, RoomStatus, LeaveReason, PeerState, Route } from './room/room.js';
 export type { AppInfo } from './room/frames.js';
 export { roomSecrets, type RoomSecrets } from './room/secrets.js';
-export { Link, type LinkOptions } from './room/link.js';
+export { Link, type LinkOptions, type LinkStats, type DeliveryOptions, type DeliveryResult } from './room/link.js';
 
 export { ALPHABET, newRoomCode, parseRoomCode, newSyncKey, parseSyncKey, parseCode, formatCode, formatSyncKey, inviteLink, parseHostHint, consumeLinkParam } from './code.js';
 export { Identity, verifyValue, isPeerId, type PeerId } from './identity.js';

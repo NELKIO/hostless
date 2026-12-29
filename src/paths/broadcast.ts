@@ -3,6 +3,7 @@
  * for development ("open the game in two tabs") and a fast path for tests. It counts as a direct path.
  */
 import { Emitter } from '../util/emitter.js';
+import { BoundedSet } from '../util/backoff.js';
 import { asBytes } from '../util/bytes.js';
 import type { PeerId } from '../identity.js';
 import type { Path, PathContext, PathEvents, PathFactory } from './types.js';
@@ -21,7 +22,7 @@ export class BroadcastPath implements Path {
   readonly maxFrame = 64_000;
   readonly events = new Emitter<PathEvents>();
   private channel: BroadcastChannel | null = null;
-  private seen = new Set<PeerId>();
+  private seen: BoundedSet<PeerId>;
   private closed = false;
 
   constructor(
@@ -29,6 +30,7 @@ export class BroadcastPath implements Path {
     name = 'broadcast',
   ) {
     this.name = name;
+    this.seen = new BoundedSet(Math.max(256, ctx.maxPeers));
     const Ctor = (globalThis as { BroadcastChannel?: typeof BroadcastChannel }).BroadcastChannel;
     if (!Ctor) return;
     this.channel = new Ctor(`hostless/${ctx.secrets.topic}`);
@@ -37,14 +39,12 @@ export class BroadcastPath implements Path {
       if (!m || m.hl !== 1 || typeof m.from !== 'string' || m.from === ctx.self) return;
       if (m.to !== null && m.to !== ctx.self) return;
       const frame = asBytes(m.frame);
-      if (!frame) return;
-      if (!this.seen.has(m.from)) {
-        this.seen.add(m.from);
-        this.events.emit('via-join', m.from);
-      }
+      if (!frame || frame.length > this.maxFrame || this.closed) return;
       this.events.emit('frame', frame, m.from);
     };
-    queueMicrotask(() => this.events.emit('up'));
+    queueMicrotask(() => {
+      if (this.up) this.events.emit('up');
+    });
   }
 
   get up(): boolean {
@@ -56,7 +56,8 @@ export class BroadcastPath implements Path {
   }
 
   bind(peer: PeerId, via: unknown): void {
-    if (via === peer) this.seen.add(peer);
+    // Only the room can authenticate a same-origin sender.
+    if (this.up && via === peer && this.seen.add(peer)) this.events.emit('via-join', peer);
   }
 
   send(to: PeerId | null, frame: Uint8Array): boolean {

@@ -19,11 +19,12 @@ import { realClock, type Clock } from '../util/timers.js';
 import { randomHex } from '../util/bytes.js';
 import { sha256Hex } from '../crypto/hash.js';
 import { cloneJson, isRecord, stableJson } from '../util/stable-json.js';
-import type { PeerId } from '../identity.js';
+import { isPeerId, type PeerId } from '../identity.js';
 import type { Room, RoomMessage } from '../room/room.js';
 import type { Seat } from '../storage/seats.js';
 
 export const AUTHORITY_PROTOCOL = 1;
+const TICK_MS = 500;
 
 // A retry may arrive after newer requests (e.g. a refused send). Retain a window on either side
 // of the oldest unanswered request, in memory and on disk.
@@ -89,12 +90,13 @@ export interface HostAuthorityOptions<S, A> {
   meta?: Record<string, unknown>;
   channel?: string;
   clock?: Clock;
+  /** Rounded up to a whole number of 500 ms ticks (minimum one tick). */
   heartbeatMs?: number;
 }
 
 type Msg<S, A> =
   | { v: number; t: 'host'; seq: number; hash: string }
-  | { v: number; t: 'join'; meta: Record<string, unknown> }
+  | { v: number; t: 'join'; meta: Record<string, unknown>; attempt?: string }
   | { v: number; t: 'welcome'; seat: number; seq: number; state: S }
   | { v: number; t: 'full' }
   | { v: number; t: 'req'; id: string; action: A }
@@ -103,6 +105,30 @@ type Msg<S, A> =
   | { v: number; t: 'act'; seq: number; seat: number; kind: 'join' | 'leave' | 'act'; action: unknown; meta?: Record<string, unknown>; hash: string }
   | { v: number; t: 'want'; seq: number }
   | { v: number; t: 'snap'; seq: number; state: S };
+
+// Only well-formed host messages can establish a pin or refresh host liveness.
+function validHostMessage<S, A>(m: Msg<S, A>): boolean {
+  const sequence = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  switch (m.t) {
+    case 'host':
+      return sequence(m.seq) && typeof m.hash === 'string';
+    case 'welcome':
+      return sequence(m.seq) && Number.isSafeInteger(m.seat) && m.seat > 0 && m.state != null;
+    case 'snap':
+      return sequence(m.seq) && m.state != null;
+    case 'act':
+      return sequence(m.seq) && Number.isSafeInteger(m.seat) && m.seat >= 0 && typeof m.hash === 'string' &&
+        (m.kind === 'join' || m.kind === 'leave' || m.kind === 'act');
+    case 'ok':
+      return typeof m.id === 'string' && sequence(m.seq);
+    case 'rej':
+      return typeof m.id === 'string' && typeof m.reason === 'string';
+    case 'full':
+      return true;
+    default:
+      return false;
+  }
+}
 
 export class HostAuthority<S, A = unknown> {
   readonly events = new Emitter<AuthorityEvents<S, A>>();
@@ -119,6 +145,8 @@ export class HostAuthority<S, A = unknown> {
   private seq = 0;
   /** host: current seats (stable across reloads) */
   private seatOf = new Map<PeerId, number>();
+  /** host: invalidate a released attempt, not a new guest session on the same link */
+  private joins = new Map<PeerId, { attempt: string; released: boolean }>();
   /** host: recent request ids per peer (duplicates are answered, not re-applied) */
   private answered = new Map<PeerId, Map<string, Msg<S, A>>>();
   private hostPeer: PeerId | null;
@@ -130,12 +158,15 @@ export class HostAuthority<S, A = unknown> {
   private gapSince = 0;
   private wantAt = 0;
   private joinAt = 0;
+  private joinAttempt?: string;
+  private awaitingWelcome = false;
   private fullAt = 0;
   private released = false;
   private requestsIssued = 0;
   private outstanding = new Map<string, { action: A; at: number; index: number }>();
   private offs: Array<() => void> = [];
   private timer: unknown;
+  private destroyed = false;
 
   constructor(opts: HostAuthorityOptions<S, A>) {
     this.room = opts.room;
@@ -145,28 +176,16 @@ export class HostAuthority<S, A = unknown> {
     this.channelName = opts.channel ?? 'ha';
     this.clock = opts.clock ?? realClock;
     this.maxSeats = opts.maxSeats ?? 16;
-    this.heartbeatMs = opts.heartbeatMs ?? 3000;
+    this.heartbeatMs = Math.max(1, Math.ceil((opts.heartbeatMs ?? 3000) / TICK_MS)) * TICK_MS;
     this.meta = opts.meta ?? {};
     this.hostPin = opts.host ? opts.host.toLowerCase() : null;
     this.hostPeer = this.hostPin && this.hostPin.length === 64 ? this.hostPin : null;
     if (this.journalSeat && this.journalSeat.peerId !== this.room.peerId) throw new Error('hostless: the seat identity must be the room identity');
     const j = this.journalSeat?.journal;
-    const followsHost = typeof j?.host === 'string' && (!this.hostPin || j.host.startsWith(this.hostPin));
-    if (j && j.v === 1 && j.code === this.room.code && j.role === opts.role && (this.isHost || followsHost)) {
-      this.seq = j.seq;
-      this._state = j.state;
-      if (this.isHost) {
-        this.seatOf = new Map(Object.entries(j.seats ?? {}));
-        for (const [p, list] of Object.entries(j.answered ?? {})) {
-          if (this.seatOf.has(p) && Array.isArray(list)) this.answered.set(p, new Map(list.slice(-MEMO_LIMIT) as Array<[string, Msg<S, A>]>));
-        }
-      } else {
-        this.hostPeer = j.host!;
-        this.mySeat = j.seats?.[this.room.peerId] ?? null;
-      }
-    }
     if (this.isHost) {
-      if (this._state === null) {
+      if (this.journalSeat && j !== null) {
+        if (!j || !this.restoreHost(j)) throw new Error('hostless: invalid or incompatible host journal');
+      } else {
         this._state = this.engine.init();
         this.seatOf.set(this.room.peerId, 0);
         if (this.engine.join) this._state = this.engine.join(this._state, 0, this.meta);
@@ -174,15 +193,25 @@ export class HostAuthority<S, A = unknown> {
         if (!this.commitHost(this._state, this.seq, this.seatOf, this.answered)) throw new Error('hostless: could not commit initial host state');
       }
       this.mySeat = 0;
+    } else if (j && j.v === 1 && j.code === this.room.code && j.role === 'guest' && isPeerId(j.host) && (!this.hostPin || j.host.startsWith(this.hostPin))) {
+      this.hostPeer = j.host;
+      const seat = j.seats?.[this.room.peerId];
+      if (Number.isSafeInteger(seat) && seat > 0 && Number.isSafeInteger(j.seq) && j.seq >= 0 && j.state != null) {
+        this.seq = j.seq;
+        this._state = j.state;
+        this.mySeat = seat;
+      }
     }
     const ch = this.room.channel<Msg<S, A>>(this.channelName);
     this.offs.push(
       ch.on((m: RoomMessage<Msg<S, A>>) => this.receive(m.peer, m.data)),
       this.room.on('peer-join', (p) => this.onPeer(p.id)),
       this.room.on('peer-restart', (p) => this.onPeer(p.id)),
+      this.room.on('peer-leave', (p) => this.joins.delete(p.id)),
     );
-    this.timer = this.clock.setInterval(() => this.tick(), 500);
+    this.timer = this.clock.setInterval(() => this.tick(), TICK_MS);
     queueMicrotask(() => {
+      if (this.destroyed) return;
       if (this.isHost) this.heartbeat();
       else for (const p of this.room.getPeers()) this.onPeer(p.id);
     });
@@ -223,6 +252,7 @@ export class HostAuthority<S, A = unknown> {
    * (including host storage failure or a guest window of 50 requests awaiting its oldest answer).
    */
   act(action: A): string | number | null {
+    if (this.destroyed) return null;
     // Retries must carry the same action, even if the caller reuses its input object.
     try {
       action = cloneJson(action);
@@ -244,10 +274,10 @@ export class HostAuthority<S, A = unknown> {
     return id;
   }
 
-  /** Host: free a seat, not a ban. A connected guest stops joining until reconnect. A guest that
-   * missed the leave (offline or send queue full) may keep its cached seat until it reconnects. */
+  /** Host: free a seat, not a ban. Retries of the released join are ignored until reconnect;
+   * a new guest session can rejoin. A guest that missed the leave may keep its cached seat. */
   release(peer: PeerId): boolean {
-    if (!this.isHost) return false;
+    if (this.destroyed || !this.isHost) return false;
     const seat = this.seatOf.get(peer);
     if (seat === undefined || seat === 0) return false;
     const next = this.engine.leave ? this.engine.leave(cloneJson(this._state as S), seat) : this._state as S;
@@ -257,11 +287,40 @@ export class HostAuthority<S, A = unknown> {
   // ---------------------------------------------------------------- host side
 
   private send(peer: PeerId, msg: Msg<S, A>): void {
-    this.room.send(peer, msg, { channel: this.channelName });
+    if (!this.destroyed) this.room.send(peer, msg, { channel: this.channelName });
   }
 
   private broadcast(msg: Msg<S, A>): void {
     this.room.broadcast(msg, { channel: this.channelName });
+  }
+
+  private restoreHost(j: HostJournal<S>): boolean {
+    if (j.v !== 1 || j.code !== this.room.code || j.role !== 'host' || !Number.isSafeInteger(j.seq) || j.seq < 0 ||
+        j.state == null || !this.fitsSnapshot(j.state, j.seq) || !isRecord(j.seats) || j.seats[this.room.peerId] !== 0) return false;
+    const taken = new Set<number>();
+    for (const [peer, seat] of Object.entries(j.seats)) {
+      if (!isPeerId(peer) || !Number.isSafeInteger(seat) || seat < 0 || seat >= this.maxSeats || taken.has(seat)) return false;
+      taken.add(seat);
+      this.seatOf.set(peer, seat);
+    }
+    if (j.answered !== undefined && !isRecord(j.answered)) return false;
+    for (const [peer, list] of Object.entries(j.answered ?? {})) {
+      if (!this.seatOf.has(peer)) continue;
+      if (!Array.isArray(list)) return false;
+      const memo = new Map<string, Msg<S, A>>();
+      for (const entry of list.slice(-MEMO_LIMIT)) {
+        if (!Array.isArray(entry)) return false;
+        const [id, raw] = entry;
+        if (!isRecord(raw) || raw.v !== AUTHORITY_PROTOCOL || raw.id !== id || (raw.t !== 'ok' && raw.t !== 'rej')) return false;
+        const answer = raw as unknown as Msg<S, A>;
+        if (!validHostMessage(answer) || (answer.t === 'ok' && answer.seq > j.seq)) return false;
+        memo.set(id, answer);
+      }
+      this.answered.set(peer, memo);
+    }
+    this.seq = j.seq;
+    this._state = j.state;
+    return true;
   }
 
   private commitHost(state: S, seq: number, seats: Map<PeerId, number>, answers: Map<PeerId, Map<string, Msg<S, A>>>): boolean {
@@ -309,6 +368,10 @@ export class HostAuthority<S, A = unknown> {
     this.answered = answers;
     this._state = next;
     this.seq = seq;
+    if (kind === 'leave') {
+      const join = this.joins.get(peer);
+      if (join) join.released = true;
+    }
     for (const p of recipients.keys()) {
       if (p !== this.room.peerId) this.send(p, act);
     }
@@ -326,7 +389,11 @@ export class HostAuthority<S, A = unknown> {
   }
 
   private applyHost(peer: PeerId, seat: number, action: A, requestId?: string): number | string | null {
-    if (this.engine.validateAction && !this.engine.validateAction(action)) return 'invalid';
+    try {
+      if (this.engine.validateAction && !this.engine.validateAction(action)) return 'invalid';
+    } catch {
+      return 'invalid';
+    }
     let next: S | null | string;
     try {
       next = this.engine.apply(cloneJson(this._state as S), seat, action);
@@ -338,7 +405,12 @@ export class HostAuthority<S, A = unknown> {
     return this.commitAct(peer, seat, 'act', action, next, undefined, requestId);
   }
 
-  private onJoin(peer: PeerId, meta: Record<string, unknown>): void {
+  private onJoin(peer: PeerId, meta: Record<string, unknown>, attempt = ''): void {
+    // Legacy guests without an attempt id have one attempt per connection.
+    if (typeof attempt !== 'string' || attempt.length > 32) return;
+    const previous = this.joins.get(peer);
+    if (previous?.released && previous.attempt === attempt) return;
+    this.joins.set(peer, { attempt, released: false });
     let seat = this.seatOf.get(peer);
     if (seat === undefined) {
       const taken = new Set(this.seatOf.values());
@@ -362,7 +434,8 @@ export class HostAuthority<S, A = unknown> {
     if (prev) return this.send(peer, prev);
     const r = this.applyHost(peer, seat, action, id);
     if (typeof r === 'number') return; // already answered by commitAct
-    const answer = { v: AUTHORITY_PROTOCOL, t: 'rej', id, reason: r ?? 'storage' } as const;
+    const answer: Msg<S, A> = { v: AUTHORITY_PROTOCOL, t: 'rej', id, reason: r ?? 'storage' };
+    if (!this.room.fits(answer, this.channelName)) answer.reason = 'too large';
     if (this.seatOf.has(peer)) this.answered.set(peer, this.withAnswer(peer, answer));
     this.send(peer, answer);
   }
@@ -377,6 +450,7 @@ export class HostAuthority<S, A = unknown> {
   }
 
   private clearSeat(): void {
+    this.awaitingWelcome = false;
     this.mySeat = null;
     this._state = null;
     this.seq = 0;
@@ -389,10 +463,12 @@ export class HostAuthority<S, A = unknown> {
 
   private onPeer(peer: PeerId): void {
     if (this.isHost) {
+      this.joins.delete(peer);
       this.heartbeat(peer);
       return;
     }
     if (peer === this.hostPeer) {
+      if (this.released) this.joinAttempt = undefined;
       this.released = false;
       this.requestJoin(true);
     }
@@ -403,7 +479,9 @@ export class HostAuthority<S, A = unknown> {
     const now = this.clock.now();
     if (!force && now - this.joinAt < (now - this.fullAt < 30_000 ? 10_000 : 2000)) return;
     this.joinAt = now;
-    this.send(this.hostPeer, { v: AUTHORITY_PROTOCOL, t: 'join', meta: this.meta });
+    this.awaitingWelcome = true;
+    this.joinAttempt ??= randomHex(8);
+    this.send(this.hostPeer, { v: AUTHORITY_PROTOCOL, t: 'join', meta: this.meta, attempt: this.joinAttempt });
   }
 
   private setState(state: S, seq: number, info: { seat: number; kind: 'join' | 'leave' | 'act' | 'snapshot'; action?: A }): void {
@@ -457,12 +535,12 @@ export class HostAuthority<S, A = unknown> {
   // ---------------------------------------------------------------- receive
 
   private receive(peer: PeerId, raw: unknown): void {
-    if (!isRecord(raw) || raw.v !== AUTHORITY_PROTOCOL || typeof raw.t !== 'string') return;
+    if (this.destroyed || !isRecord(raw) || raw.v !== AUTHORITY_PROTOCOL || typeof raw.t !== 'string') return;
     const m = raw as unknown as Msg<S, A>;
     if (this.isHost) {
       switch (m.t) {
         case 'join':
-          return this.onJoin(peer, isRecord(m.meta) ? m.meta : {});
+          return this.onJoin(peer, isRecord(m.meta) ? m.meta : {}, m.attempt);
         case 'req':
           if (typeof m.id === 'string' && m.id.length <= 32) this.onRequest(peer, m.id, m.action);
           return;
@@ -475,6 +553,7 @@ export class HostAuthority<S, A = unknown> {
       }
     }
     // guest
+    if (!validHostMessage(m)) return;
     if (m.t === 'host') {
       if (this.hostPeer === null && (!this.hostPin || peer.startsWith(this.hostPin))) {
         this.hostPeer = peer;
@@ -495,7 +574,7 @@ export class HostAuthority<S, A = unknown> {
     this.hostSeen = this.clock.now();
     switch (m.t) {
       case 'welcome':
-        if (!Number.isSafeInteger(m.seat) || !Number.isSafeInteger(m.seq)) return;
+        this.awaitingWelcome = false;
         this.fullAt = 0;
         this.mySeat = m.seat;
         this.buffered.clear();
@@ -509,13 +588,12 @@ export class HostAuthority<S, A = unknown> {
         this.fullAt = this.clock.now();
         return;
       case 'snap':
-        if (this.mySeat === null || !Number.isSafeInteger(m.seq)) return;
+        if (this.mySeat === null) return;
         this.buffered.clear();
         this.setState(m.state, m.seq, { seat: -1, kind: 'snapshot' });
         return;
       case 'act':
-        if (!Number.isSafeInteger(m.seq) || this._state === null) return;
-        if (m.seq <= this.seq) return;
+        if (this._state === null || m.seq <= this.seq) return;
         if (m.kind === 'leave' && m.seat === this.mySeat) {
           this.released = true;
           this.clearSeat();
@@ -533,7 +611,7 @@ export class HostAuthority<S, A = unknown> {
         if (this.outstanding.delete(m.id)) this.events.emit('accepted', { id: m.id, seq: m.seq });
         return;
       case 'rej':
-        if (this.outstanding.delete(m.id)) this.events.emit('rejected', { id: m.id, reason: String(m.reason) });
+        if (this.outstanding.delete(m.id)) this.events.emit('rejected', { id: m.id, reason: m.reason });
         return;
       default:
         return;
@@ -557,7 +635,8 @@ export class HostAuthority<S, A = unknown> {
       this.hostOnline = false;
       this.events.emit('host', { peer: this.hostPeer, online: false });
     }
-    if (this.hostPeer && this.mySeat === null) this.requestJoin();
+    // The guest journal is only a cache: a rejoin or its welcome can be refused by a full queue.
+    if (this.hostPeer && (this.mySeat === null || this.awaitingWelcome)) this.requestJoin();
     if (this.buffered.size && now - this.gapSince > 800) this.want();
     // Only retry within the host's per-seat answer window.
     for (const [id, o] of this.outstanding) {
@@ -572,6 +651,10 @@ export class HostAuthority<S, A = unknown> {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.outstanding.clear();
+    this.buffered.clear();
     this.clock.clearInterval(this.timer);
     for (const off of this.offs) off();
     this.offs = [];

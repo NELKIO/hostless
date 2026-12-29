@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { collect, world } from '../helpers.js';
 import { FakeMqttNetwork, topicMatches } from '../../src/testing/fake-mqtt-broker.js';
-import { mqttPath } from '../../src/paths/mqtt.js';
-import { encodeLength, packet, PacketReader, PacketType } from '../../src/paths/mqtt-client.js';
+import { mqttPath, type MqttPath } from '../../src/paths/mqtt.js';
+import { encodeLength, MqttClient, packet, PacketReader, PacketType, readStr } from '../../src/paths/mqtt-client.js';
 import { nostrPath } from '../../src/paths/nostr.js';
 import { FakeNostrNetwork } from '../../src/testing/fake-nostr-relay.js';
 
@@ -54,6 +54,88 @@ describe('mqtt codec', () => {
 });
 
 describe('mqtt path', () => {
+  it('keeps the refusal code when the broker closes after CONNACK', async () => {
+    const { w, fake } = setup();
+    const broker = fake.get(BROKERS[0]);
+    broker.behaviour.refuseCode = 5;
+    const a = await w.join({ paths: [mqttPath({ brokers: [broker.url], ws: fake.ws })] });
+    await w.run(100);
+    expect(a.pathInfo()[0].status).toMatchObject({ brokers: [{ error: 'refused (5)' }] });
+  });
+
+  it('rejects duplicate CONNACK without leaking keepalive timers', async () => {
+    const { w, fake } = setup();
+    const broker = fake.get(BROKERS[0]);
+    const client = new MqttClient(broker.url, { ws: fake.ws, clock: w.clock, clientId: 'test' });
+    await w.run(100);
+    const [conn] = broker.connections;
+    conn.push(packet(PacketType.Connack, 0, Uint8Array.of(0, 0)));
+    await w.run(100);
+    const connected = client.connected;
+    client.end();
+    await w.run(100);
+    expect({ connected, pending: w.clock.pending }).toEqual({ connected: false, pending: 0 });
+  });
+
+  it('reconnects when PINGRESP stops even if publishes keep arriving', async () => {
+    const { w, fake } = setup();
+    const broker = fake.get(BROKERS[0]);
+    broker.behaviour.ignorePings = true;
+    const a = await w.join({ paths: [mqttPath({ brokers: [broker.url], ws: fake.ws, keepaliveS: 1 })], aloneMs: 200 });
+    await w.run(2700);
+    expect(broker.stats.publishes).toBeGreaterThan(5);
+    expect(a.pathInfo()[0]).toMatchObject({ up: false, status: { brokers: [{ error: 'keepalive timeout' }] } });
+    broker.behaviour.ignorePings = false;
+    await w.run(3000);
+    expect(a.pathInfo()[0].up).toBe(true);
+    expect(broker.stats.connects).toBe(2);
+  });
+
+  it.each([1, 1.5])('rotates brokers independently per recipient (fanout %s)', async (fanout) => {
+    const { w, fake } = setup();
+    const a = await w.join({ paths: [mqttPath({ brokers: BROKERS, ws: fake.ws, fanout })] });
+    await w.run(100);
+    const [path] = (a as unknown as { paths: MqttPath[] }).paths;
+    const broker = fake.get(BROKERS[0]);
+    const [conn] = broker.connections;
+    const reader = new PacketReader();
+    const topics = new Set<string>();
+    const send = conn.socket.send.bind(conn.socket);
+    conn.socket.send = (data) => {
+      if (typeof data !== 'string') for (const p of reader.push(data)!) topics.add(readStr(p.body, 0)![0]);
+      send(data);
+    };
+    for (let i = 0; i < 2; i++) {
+      path.send('a', Uint8Array.of(i));
+      path.send('b', Uint8Array.of(i));
+    }
+    expect(topics.size).toBe(2);
+    expect(path.status().brokers).toMatchObject([{ sent: 3 }, { sent: 2 }]);
+  });
+
+  it('emits down once when closing an active MQTT path', async () => {
+    const { w, join } = setup();
+    const a = await join();
+    await w.run(100);
+    const [path] = (a as unknown as { paths: MqttPath[] }).paths;
+    let downs = 0;
+    path.events.on('down', () => downs++);
+    path.close();
+    expect(downs).toBe(1);
+  });
+
+  it('reconnects after a publish write fails with keepalive disabled', async () => {
+    const { w, fake } = setup();
+    const broker = fake.get(BROKERS[0]);
+    const a = await w.join({ paths: [mqttPath({ brokers: [broker.url], ws: fake.ws, keepaliveS: 0 })] });
+    await w.run(100);
+    const [conn] = broker.connections;
+    conn.socket.send = () => { throw new Error('socket write failed'); };
+    await w.run(6000);
+    expect(broker.stats.connects).toBe(2);
+    expect(a.pathInfo()[0].up).toBe(true);
+  });
+
   it('links two rooms over brokers only', async () => {
     const { w, join } = setup();
     const a = await join();

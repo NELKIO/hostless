@@ -101,6 +101,7 @@ function validHello(x: unknown): x is Hello {
     isRecord(x.app) &&
     typeof x.app.id === 'string' &&
     (typeof x.app.protocol === 'number' || typeof x.app.protocol === 'string') &&
+    (x.app.version === undefined || typeof x.app.version === 'string') &&
     isRecord(x.meta) &&
     isRecord(x.hints) &&
     (x.reject === undefined || x.reject === 'full' || x.reject === 'protocol') &&

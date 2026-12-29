@@ -162,6 +162,9 @@ export const ledger = {
   },
 };
 
+const deviceIds = new WeakMap<object, Map<string, { id: string; persisted: boolean }>>();
+const noStorage = {};
+
 /** A stable random id for this browser and app (persisted when storage works). */
 export function deviceId(app: string, storage?: { getItem(k: string): string | null; setItem(k: string, v: string): void } | null): string {
   const key = `hostless:${app}:device`;
@@ -173,19 +176,35 @@ export function deviceId(app: string, storage?: { getItem(k: string): string | n
       store = null;
     }
   }
+  const scope = store ?? noStorage;
+  let ids = deviceIds.get(scope);
+  if (!ids) {
+    ids = new Map();
+    deviceIds.set(scope, ids);
+  }
+  const cached = ids.get(key);
   try {
     const saved = store?.getItem(key);
-    if (saved && /^[a-z0-9]{12,32}$/.test(saved)) return saved;
+    if (saved && /^[a-z0-9]{12,32}$/.test(saved)) {
+      ids.set(key, { id: saved, persisted: true });
+      return saved;
+    }
   } catch {
     // A failed read is not evidence that this device has no saved id.
+    if (cached) return cached.id;
     store = null;
   }
-  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(12));
-  const id = [...bytes].map((b) => (b % 36).toString(36)).join('');
+  // Retry a failed write with the same id, but respect an explicit storage clear.
+  let id = cached?.persisted ? undefined : cached?.id;
+  if (!id) {
+    const bytes = globalThis.crypto.getRandomValues(new Uint8Array(12));
+    id = [...bytes].map((b) => (b % 36).toString(36)).join('');
+  }
   try {
     store?.setItem(key, id);
   } catch {
-    /* volatile */
+    store = null;
   }
+  ids.set(key, { id, persisted: !!store });
   return id;
 }

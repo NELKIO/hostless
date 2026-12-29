@@ -64,6 +64,35 @@ describe('turn match', () => {
     expect(a.everyoneHasIt).toBe(true);
   });
 
+  it('emits the winning move before the result when a path acknowledges sends synchronously', async () => {
+    const w = world();
+    const engine = raceTo(1, 3);
+    const identities = Array.from({ length: 3 }, () => Identity.generate());
+    const paths = identities.map((id) => w.net.attach('direct', id.peerId));
+    const matches = [];
+    for (const [i, identity] of identities.entries()) {
+      const room = await w.join({ identity, paths: [paths[i]] });
+      matches.push(new TurnMatch({ room, engine, seats: 3, role: i === 0 ? 'host' : 'guest', clock: w.clock }));
+    }
+    for (const m of matches) m.ready({ ok: true });
+    await w.run(2000);
+    // Both the author and the first guest relaying to the third seat get an immediate head.
+    const seen = matches.map((m) => {
+      const order: string[] = [];
+      m.on('move', ({ index }) => order.push(`move ${index}`));
+      m.on('result', () => order.push('result'));
+      return order;
+    });
+    for (const path of paths) {
+      path.send = (to, frame) => {
+        paths.find((p) => p.self === to)!.deliver(frame, path.self);
+        return true;
+      };
+    }
+    expect(matches[0].move(1)).toBe(true);
+    expect(seen).toEqual(matches.map(() => ['move 0', 'result']));
+  });
+
   it('waits for the agreed lineup before the first move, even in a start listener', async () => {
     const w = world({ media: { direct: { direct: true, latency: 15 } } });
     const engine = raceTo(3, 2);

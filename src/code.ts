@@ -22,7 +22,22 @@ export interface ParseOptions {
   param?: string;
 }
 
-const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function matchesParam(name: string, param: string): boolean {
+  if (name.toLowerCase() === param.toLowerCase()) return true;
+  try {
+    return decodeURIComponent(name.replace(/\+/g, ' ')).toLowerCase() === param.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function paramValue(text: string, param: string): string | undefined {
+  // Split before decoding so escaped delimiters belong to the name, not the surrounding link.
+  for (const [, name, value] of text.matchAll(/(?:^|[#?&])([^#?&=]*)=([^&#\s]*)/g)) {
+    if (matchesParam(name, param)) return value;
+  }
+  return undefined;
+}
 
 /**
  * A code from user input: the bare code (any case, spaces and dashes ignored) or a link that
@@ -31,9 +46,7 @@ const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export function parseCode(value: unknown, { length = ROOM_CODE_LENGTH, param = 'room' }: ParseOptions = {}): string | null {
   const text = String(value ?? '').trim();
   if (!text || text.length > 4096) return null;
-  const pattern = new RegExp(`(?:^|[#?&])${escape(param)}=([^&#\\s]*)`, 'i');
-  const match = pattern.exec(text.split('#', 2)[1] ?? '') ?? pattern.exec(text);
-  let raw = match ? match[1] : text;
+  let raw = paramValue(text.split('#', 2)[1] ?? '', param) ?? paramValue(text, param) ?? text;
   try {
     raw = decodeURIComponent(raw);
   } catch {
@@ -57,15 +70,25 @@ export function formatCode(code: string, group = 5): string {
 export const formatSyncKey = (key: string) => formatCode(key, 4);
 
 /**
- * A shareable link: `base` without its fragment plus `#param=code`. The code lives in the fragment,
- * so it is never sent to the web server hosting the page.
+ * A shareable link: remove any previous invitation or sync key before appending `#param=code`.
+ * Other query parameters are preserved. The new code lives only in the fragment.
  */
 export function inviteLink(code: string, { param = 'room', base, host }: { param?: string; base?: string; host?: string } = {}): string {
   const href = base ?? globalThis.location?.href ?? '';
-  const clean = href.split('#')[0];
+  let clean = href.split('#')[0];
+  const query = clean.indexOf('?');
+  if (query !== -1) {
+    const reserved = new Set(['room', 'sync', 'host', param.toLowerCase()]);
+    // Preserve unrelated URL bytes (flags, custom escaping and relative links).
+    const keep = clean.slice(query + 1).split('&').filter((part) => {
+      const name = new URLSearchParams(part).keys().next().value;
+      return name === undefined || !reserved.has(name.toLowerCase());
+    }).join('&');
+    clean = clean.slice(0, query) + (keep ? `?${keep}` : '');
+  }
   // `host`: the inviting player's peer id (shortened to 16 hex); guests then accept a match only
   // from that identity, even if someone else holding the code tries to start one first
-  return `${clean}#${param}=${code}${host ? `&host=${host.slice(0, 16).toLowerCase()}` : ''}`;
+  return `${clean}#${encodeURIComponent(param)}=${encodeURIComponent(code)}${host ? `&host=${encodeURIComponent(host.slice(0, 16).toLowerCase())}` : ''}`;
 }
 
 /** The host hint of an invite link (`&host=…`), or null. */
@@ -84,7 +107,10 @@ export function consumeLinkParam(param = 'room'): void {
     const rest = loc.hash
       .slice(1)
       .split('&')
-      .filter((part) => part && !part.toLowerCase().startsWith(param.toLowerCase() + '='));
+      .filter((part) => {
+        const eq = part.indexOf('=');
+        return part && (eq === -1 || !matchesParam(part.slice(0, eq), param));
+      });
     const url = loc.pathname + loc.search + (rest.length ? '#' + rest.join('&') : '');
     globalThis.history?.replaceState?.(globalThis.history.state, '', url);
   } catch {

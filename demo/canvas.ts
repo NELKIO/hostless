@@ -7,6 +7,7 @@ defineHostlessElements();
 const APP = { id: 'hostless-demo-canvas', protocol: 1 };
 const SIZE = 32;
 const COLORS = ['#1d1d1f', '#e03131', '#f08c00', '#fab005', '#2f9e44', '#1971c2', '#7048e8', '#f8f9fa'];
+const COLOR_NAMES = ['black', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'white'];
 type Dot = { x: number; y: number; c: number };
 
 let replica: Hosted<Replica<Dot>> | null = null;
@@ -18,7 +19,7 @@ for (const [i, c] of COLORS.entries()) {
   const b = document.createElement('button');
   b.className = 'swatch';
   b.style.background = c;
-  b.setAttribute('aria-label', `color ${i + 1}`);
+  b.setAttribute('aria-label', COLOR_NAMES[i]);
   b.setAttribute('aria-pressed', String(i === color));
   b.addEventListener('click', () => {
     color = i;
@@ -55,17 +56,22 @@ function at(e: PointerEvent): Dot {
 }
 
 let last = -1;
-let down = false;
+let pointer: number | null = null;
 canvas.addEventListener('pointerdown', (e) => {
-  down = true;
+  if (pointer !== null) return;
   canvas.setPointerCapture(e.pointerId);
+  pointer = e.pointerId;
   stroke(e);
 });
-canvas.addEventListener('pointermove', (e) => down && stroke(e));
-canvas.addEventListener('pointerup', () => {
-  down = false;
+canvas.addEventListener('pointermove', (e) => e.pointerId === pointer && stroke(e));
+function endStroke(e: PointerEvent) {
+  if (e.pointerId !== pointer) return;
+  pointer = null;
   last = -1;
-});
+}
+canvas.addEventListener('pointerup', endStroke);
+canvas.addEventListener('pointercancel', endStroke);
+canvas.addEventListener('lostpointercapture', endStroke);
 function stroke(e: PointerEvent) {
   const d = at(e);
   const key = d.y * SIZE + d.x;

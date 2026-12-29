@@ -9,7 +9,7 @@
  * as indicative, not as a leaderboard to trust.
  */
 import { sha256Hex } from './crypto/hash.js';
-import { generateSecret, isValidSecret } from './crypto/schnorr.js';
+import { generateSecret, isValidSecret, peerIdOf } from './crypto/schnorr.js';
 import { fromHex, isHex, toHex } from './util/bytes.js';
 import { isRecord, tryParse } from './util/stable-json.js';
 import { realClock, type Clock } from './util/timers.js';
@@ -73,6 +73,10 @@ export interface PublicStatsOptions {
   clock?: Clock;
   debounceMs?: number;
   timeoutMs?: number;
+  /** Totals: maximum UTF-8 response bytes per relay (default 8 MiB). Over-budget relays are excluded. */
+  maxResponseBytes?: number;
+  /** Totals: number of reports requested and allowed per relay (default 5000). */
+  maxEvents?: number;
 }
 
 export class PublicStats {
@@ -81,6 +85,7 @@ export class PublicStats {
   private timer: unknown = null;
   private opening: Promise<Uint8Array | null> | null = null;
   private lastPublished: string | null = null;
+  private partial: NostrEvent | null = null;
   private lastCreated = -Infinity;
   private _reachable = 0;
   readonly tag: string;
@@ -135,16 +140,26 @@ export class PublicStats {
     this.opening ??= this.secret().finally(() => { this.opening = null; });
     const secret = await this.opening;
     if (!secret) return 0;
+    // Re-signing a partial publication with a later timestamp could overwrite another tab's progress.
+    if (this.partial && (this.partial.content !== text || this.partial.pubkey !== peerIdOf(secret))) this.partial = null;
     const previous = this.lastCreated;
-    const createdAt = Math.max(Math.floor(this.clock.now() / 1000), previous + 1);
-    this.lastCreated = createdAt;
-    const event = signEvent(secret, { kind: STATS_KIND, created_at: createdAt, tags: [['d', this.d], ['t', this.tag]], content: text });
+    const event = this.partial ?? signEvent(secret, {
+      kind: STATS_KIND,
+      created_at: Math.max(Math.floor(this.clock.now() / 1000), previous + 1),
+      tags: [['d', this.d], ['t', this.tag]],
+      content: text,
+    });
+    this.lastCreated = event.created_at;
     const res = await publishEvent(event, { relays: this.o.relays ?? DEFAULT_STORAGE_RELAYS, ws: this.o.ws, timeoutMs: this.o.timeoutMs ?? 7000 });
     // A relay can reply OK true but keep a newer version, which would still win in totals.
     const superseded = res.replies.filter((r) => r.ok && /newer|superseded/i.test(r.message ?? '')).length;
-    if (createdAt === this.lastCreated) {
+    if (event.created_at === this.lastCreated) {
       if (!res.accepted) this.lastCreated = previous;
-      else this.lastPublished = superseded ? null : text;
+      else if (res.accepted < res.replies.length && res.accepted > superseded) this.partial = event;
+      else if (!superseded) {
+        this.lastPublished = text;
+        this.partial = null;
+      }
     }
     return res.accepted - superseded;
   }
@@ -160,7 +175,17 @@ export class PublicStats {
 
   /** Read every browser's newest valid report and add them up. */
   async totals(): Promise<Totals> {
-    const res = await queryRelays({ kinds: [STATS_KIND], '#t': [this.tag], limit: 5000 }, { relays: this.o.relays ?? DEFAULT_STORAGE_RELAYS, ws: this.o.ws, timeoutMs: this.o.timeoutMs ?? 7000 });
+    const maxEvents = this.o.maxEvents ?? 5000;
+    const res = await queryRelays(
+      { kinds: [STATS_KIND], '#t': [this.tag], limit: maxEvents },
+      {
+        relays: this.o.relays ?? DEFAULT_STORAGE_RELAYS,
+        ws: this.o.ws,
+        timeoutMs: this.o.timeoutMs ?? 7000,
+        maxEvents,
+        maxResponseBytes: this.o.maxResponseBytes,
+      },
+    );
     this._reachable = res.reachable;
     return totalOf(res.events, this.d);
   }

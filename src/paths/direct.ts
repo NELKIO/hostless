@@ -108,11 +108,13 @@ export class DirectPath implements Path {
     const action = this.room.makeAction('hl');
     this.action = action;
     action.onMessage((data, { peerId }) => {
+      if (this.closed) return;
       const bytes = asBytes(data);
       if (bytes && bytes.length <= this.maxFrame + 1024) this.events.emit('frame', bytes, peerId);
     });
     this.room.onPeerJoin(
       ({ peerId }) => {
+        if (this.closed) return;
         const wasUp = this.up;
         this.channels.add(peerId);
         netlog('direct-channel', { via: peerId });
@@ -122,12 +124,13 @@ export class DirectPath implements Path {
       { replay: true },
     );
     this.room.onPeerLeave(({ peerId }) => {
-      if (!this.channels.delete(peerId)) return;
+      if (this.closed || !this.channels.delete(peerId)) return;
       for (const [peer, via] of this.byPeer) if (via === peerId) this.byPeer.delete(peer);
       this.events.emit('via-gone', peerId);
       if (!this.up) this.events.emit('down');
     });
     this.room.onError?.((error) => {
+      if (this.closed) return;
       netlog('direct-error', { code: error.code, message: error.message });
       this.events.emit('error', error.code, error.message ?? '');
     });
@@ -146,7 +149,10 @@ export class DirectPath implements Path {
 
   bind(peer: PeerId, via: unknown): void {
     if (typeof via !== 'string' || !this.channels.has(via)) return;
+    this.byPeer.delete(peer);
     this.byPeer.set(peer, via);
+    // Refused identities can also be bound to send them a directed rejection.
+    if (this.byPeer.size > Math.max(256, this.ctx.maxPeers)) this.byPeer.delete(this.byPeer.keys().next().value!);
   }
 
   send(to: PeerId | null, frame: Uint8Array): boolean {

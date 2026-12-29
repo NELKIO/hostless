@@ -44,7 +44,7 @@ export class FakeTrystero {
       left: false,
     };
     this.peers.set(me.id, me);
-    this.clock.setTimeout(() => {
+    const dial = this.clock.setTimeout(() => {
       for (const other of this.peers.values()) {
         if (other === me || other.left || other.roomId !== roomId || other.password !== me.password) continue;
         this.connect(me, other);
@@ -74,6 +74,7 @@ export class FakeTrystero {
       onError: () => {},
       leave: async () => {
         me.left = true;
+        this.clock.clearTimeout(dial);
         for (const id of [...me.links]) this.disconnect(me.id, id);
       },
     };

@@ -53,6 +53,26 @@ it('deviceId does not overwrite the saved device after a failed read', () => {
   expect(deviceId('game', storage)).toBe(original);
 });
 
+it('retains the current device contribution during a transient read failure', () => {
+  const storage = new MemoryStorage();
+  const id = deviceId('game', storage);
+  storage.failReads = true;
+  expect(deviceId('game', storage)).toBe(id);
+  storage.failReads = false;
+  storage.removeItem('hostless:game:device');
+  expect(deviceId('game', storage)).not.toBe(id);
+});
+
+it('reuses a volatile device id across failed writes and persists it once storage recovers', () => {
+  const storage = new MemoryStorage();
+  storage.failWrites = true;
+  const id = deviceId('game', storage);
+  expect(deviceId('game', storage)).toBe(id);
+  storage.failWrites = false;
+  expect(deviceId('game', storage)).toBe(id);
+  expect(storage.getItem('hostless:game:device')).toBe(id);
+});
+
 describe('ledger', () => {
   it('keeps prototype names as device ids and nested counters', () => {
     const counters = { ['__proto__']: { constructor: 2, ['__proto__']: 5 }, toString: 3 };

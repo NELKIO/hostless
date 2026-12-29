@@ -12,12 +12,8 @@ export interface StorageLike {
 
 export function defaultStorage(): StorageLike | null {
   try {
-    const s = (globalThis as { localStorage?: StorageLike }).localStorage;
-    if (!s) return null;
-    const probe = '__hostless_probe__';
-    s.setItem(probe, '1');
-    s.removeItem(probe);
-    return s;
+    // A full store can still restore existing seats. Only the actual write tests quota.
+    return (globalThis as { localStorage?: StorageLike }).localStorage ?? null;
   } catch {
     return null;
   }
@@ -65,7 +61,7 @@ export class SafeStore {
     } catch {
       return false;
     }
-    return this.set(key, text);
+    return text !== undefined && this.set(key, text);
   }
 
   remove(key: string): boolean {

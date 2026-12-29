@@ -102,7 +102,10 @@ export class Mailbox {
       { kinds: [MAILBOX_KIND], authors: [author], '#d': [this.tag(author, key)], limit: 2 },
       { relays: this.relays, ws: this.o.ws, timeoutMs: this.o.timeoutMs ?? 7000 },
     );
-    const sorted = res.events.sort((a, b) => b.created_at - a.created_at);
+    // A final can be verified independently even if its relay disconnected before EOSE.
+    const sorted = res.perRelay.flatMap((r) => r.events)
+      .filter((e) => Number.isSafeInteger(e.created_at))
+      .sort((a, b) => b.created_at - a.created_at);
     for (const e of sorted) {
       const value = this.open(e, author, key);
       if (value !== undefined) return value;

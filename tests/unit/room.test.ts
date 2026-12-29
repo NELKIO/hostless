@@ -4,6 +4,8 @@ import { Identity } from '../../src/identity.js';
 import type { Room } from '../../src/room/room.js';
 import { roomSecrets } from '../../src/room/secrets.js';
 import { decodeHello, encodeHello } from '../../src/room/frames.js';
+import { ManualClock } from '../../src/util/timers.js';
+import { MemoryNetwork } from '../../src/testing/memory-network.js';
 
 describe('room', () => {
   it('isolates a synchronous path failure and opens the remaining paths', async () => {
@@ -22,6 +24,90 @@ describe('room', () => {
     const other = w.net.attach('direct', Identity.generate().peerId);
     await expect(w.join({ paths: [first, () => second, async () => other] })).rejects.toThrow(/two paths named/);
     expect([first.closed, second.closed, other.closed]).toEqual([true, true, true]);
+  });
+
+  it('rejects an invalid segment size at join, closing the opened paths', async () => {
+    const w = world();
+    const path = w.net.attach('direct', Identity.generate().peerId);
+    await expect(w.join({ paths: [path], link: { segmentBytes: -1 } })).rejects.toThrow(/segmentBytes/);
+    expect(path.closed).toBe(true);
+  });
+
+  it('rejects a path whose frame cannot hold a data payload', async () => {
+    const w = world({ media: { relay: { maxFrame: 100 } } });
+    const path = w.net.attach('relay', Identity.generate().peerId);
+    await expect(w.join({ paths: [path] })).rejects.toThrow(/maxFrame/);
+    expect(path.closed).toBe(true);
+  });
+
+  it('rejects a DATA-capable frame limit when no path can carry a signed HELLO', async () => {
+    const w = world({ media: { relay: { maxFrame: 200 } } });
+    const path = w.net.attach('relay', Identity.generate().peerId);
+    await expect(w.join({ paths: [path] })).rejects.toThrow(/maxFrame/);
+    expect(path.closed).toBe(true);
+  });
+
+  it('needs only one HELLO-capable path and preserves working metadata on a frame limit error', async () => {
+    const w = world({ media: { small: { maxFrame: 200 }, relay: { maxFrame: 600 } } });
+    const a = await w.join({ meta: { name: 'Ann' } });
+    expect(() => a.setMeta({ name: 'x'.repeat(300) })).toThrow(/maxFrame/);
+    const b = await w.join();
+    await w.run(500);
+    expect(b.getPeer(a.peerId)?.meta).toEqual({ name: 'Ann' });
+  });
+
+  it('caps a segment override at the smallest path frame for both delivery modes', async () => {
+    const w = world({ media: { relay: { maxFrame: 1500 } } });
+    const a = await w.join({ link: { segmentBytes: 16_384, compressAbove: Infinity } });
+    const b = await w.join();
+    const got = collect(b);
+    await w.run(500);
+    const data = 'x'.repeat(3000);
+    expect(a.send(b.peerId, data)).toBe(true);
+    expect(a.send(b.peerId, data, { reliable: false })).toBe(false);
+    await w.run(500);
+    expect(got).toEqual([data]);
+    expect(a.delivered(b.peerId)).toBe(true);
+  });
+
+  it('announces, answers, and reports incompatibilities at clock zero', async () => {
+    const w = world();
+    const clock = new ManualClock(0);
+    const net = new MemoryNetwork(clock).medium('relay', { latency: 1 });
+    const opts = { clock, paths: [net.path('relay')] };
+    const a = await w.join(opts);
+    const b = await w.join(opts);
+    const c = await w.join({ ...opts, app: { ...a.app, protocol: 2 } });
+    const incompatible: string[] = [];
+    a.on('incompatible', ({ peer }) => incompatible.push(peer));
+    await clock.advanceAsync(50);
+    expect(b.getPeer(a.peerId)).not.toBeNull();
+    expect(incompatible).toEqual([c.peerId]);
+  });
+
+  it('keeps the latest metadata from two updates in the same clock tick', async () => {
+    const w = world({ media: { direct: { direct: true, latency: 15 } } });
+    const a = await w.join();
+    const b = await w.join();
+    await w.run(500);
+    a.setMeta({ step: 1 });
+    a.setMeta({ step: 2 });
+    await w.run(30);
+    expect(b.getPeer(a.peerId)?.meta).toEqual({ step: 2 });
+  });
+
+  it('does not expose mutable remote peer metadata or the app descriptor', async () => {
+    const w = world();
+    const app = { id: 'test-game', protocol: 1 };
+    const a = await w.join({ app, meta: { player: { name: 'Ann' } } });
+    app.protocol = 2;
+    const b = await w.join();
+    await w.run(1000);
+    const peer = b.getPeer(a.peerId)!;
+    expect(peer?.app.protocol).toBe(1);
+    peer.app.protocol = 3;
+    (peer.meta.player as { name: string }).name = 'Eve';
+    expect(b.getPeer(a.peerId)).toMatchObject({ app: { protocol: 1 }, meta: { player: { name: 'Ann' } } });
   });
 
   it('rejects invalid metadata without leaking paths or replacing a working announcement', async () => {
@@ -136,6 +222,33 @@ describe('room', () => {
     expect(a.getPeers()).toHaveLength(0);
   });
 
+  it('all concurrent leave callers wait for path shutdown', async () => {
+    const w = world();
+    const room = await w.join();
+    const first = room.leave();
+    let status: string | undefined;
+    const second = room.leave().then(() => { status = room.status; });
+    await Promise.all([first, second, w.run(200)]);
+    expect(status).toBe('closed');
+  });
+
+  it('isolates a throwing path during delivery and shutdown', async () => {
+    const w = world({ media: { first: {}, second: {} } });
+    const identity = Identity.generate();
+    const first = w.net.attach('first', identity.peerId);
+    const a = await w.join({ identity, paths: [first, w.net.path('second')] });
+    const b = await w.join();
+    await w.run(500);
+    const got = collect(b);
+    first.send = () => { throw new Error('transport failed'); };
+    expect(a.send(b.peerId, 'still here')).toBe(true);
+    await w.run(500);
+    expect(got).toEqual(['still here']);
+    await Promise.all([a.leave(), w.run(200)]);
+    expect(first.closed).toBe(true);
+    expect(b.getPeers()).toEqual([]);
+  });
+
   it('says goodbye on leave', async () => {
     const w = world();
     const a = await w.join();
@@ -160,6 +273,19 @@ describe('room', () => {
     expect(seen.sort()).toEqual([1, 2]);
   });
 
+  it('withdraws the old link when a peer restarts with an incompatible protocol', async () => {
+    const w = world();
+    const a = await w.join();
+    const b = await w.join();
+    await w.run(1000);
+    expect(a.getPeer(b.peerId)).not.toBeNull();
+    crash(b);
+    await w.join({ identity: b.identity, app: { ...b.app, protocol: 2 } });
+    await w.run(500);
+    expect(a.getPeer(b.peerId)).toBeNull();
+    expect(a.send(b.peerId, 'wrong version')).toBe(false);
+  });
+
   it('detects a reload of the peer and keeps talking to the new page', async () => {
     const w = world();
     const id = Identity.generate();
@@ -178,6 +304,19 @@ describe('room', () => {
     a.send(id.peerId, 'after reload');
     await w.run(1000);
     expect(got).toEqual(['after reload']);
+  });
+
+  it('peer-restart reflects the new app version and forgets the previous RTT', async () => {
+    const w = world({ media: { relay: { latency: 1 } } });
+    const a = await w.join();
+    const b = await w.join();
+    await w.run(4500); // let the first periodic ping complete
+    expect(a.getPeer(b.peerId)?.rtt).not.toBeNull();
+    crash(b);
+    const restarted = a.events.next('peer-restart');
+    await w.join({ identity: b.identity, app: { ...b.app, version: '2' } });
+    await w.run(100);
+    expect((await restarted)[0]).toMatchObject({ app: { version: '2' }, rtt: null });
   });
 
   it('ignores an old hello replayed by an eavesdropper', async () => {
@@ -279,6 +418,33 @@ describe('room', () => {
     expect(a.getPeers()).toHaveLength(0);
     expect(b.getPeers()).toHaveLength(0);
     expect(CODE).not.toBe('ZZZZZZZZZZ');
+  });
+});
+
+describe('MemoryNetwork', () => {
+  it('does not deliver in-flight frames to a superseded endpoint', async () => {
+    const w = world();
+    const a = w.net.attach('relay', Identity.generate().peerId);
+    const old = w.net.attach('relay', Identity.generate().peerId);
+    const got: number[] = [];
+    old.events.on('frame', (frame) => got.push(frame[0]));
+    a.send(old.self, new Uint8Array([42]));
+    w.net.attach('relay', old.self);
+    await w.run(200);
+    expect(got).toEqual([]);
+  });
+
+  it('closing a replaced endpoint does not disconnect its replacement', async () => {
+    const w = world();
+    const a = w.net.attach('relay', Identity.generate().peerId);
+    const old = w.net.attach('relay', Identity.generate().peerId);
+    const replacement = w.net.attach('relay', old.self);
+    old.close();
+    const got: number[] = [];
+    replacement.events.on('frame', (frame) => got.push(frame[0]));
+    a.send(replacement.self, new Uint8Array([42]));
+    await w.run(200);
+    expect(got).toEqual([42]);
   });
 });
 
@@ -440,6 +606,64 @@ describe('room hardening', () => {
     await w.run(250);
     expect(got).toEqual(['once']);
     expect(a.getPeer(b.peerId)?.state).toBe('away');
+  });
+
+  it.each(['timeout', 'full'])('never reuses sequence numbers after asymmetric %s and eviction', async (reason) => {
+    const w = world({ media: { relay: { latency: 1 } } });
+    const a = await w.join({ leaveMs: 500, maxPeers: 2 });
+    const identity = Identity.generate();
+    const b = await w.join({ identity });
+    const path = w.net.attach('relay', Identity.generate().peerId);
+    const got = collect(b);
+    const directed = (reject?: 'full') => {
+      const body = { sid: b.sid, at: w.clock.now(), to: a.peerId, app: b.app, hints: {}, meta: {}, reject };
+      path.send(a.peerId, encodeHello(identity, a.secrets, body));
+    };
+    await w.run(50);
+    const first = a.sendConfirmed(b.peerId, 'first');
+    await w.run(300);
+    expect(await first).toBe('acked');
+    if (reason === 'full') {
+      directed('full');
+      await w.run(50);
+      expect(a.getPeer(b.peerId)).toBeNull();
+      directed(); // while retained, admission must resume the existing sequence space
+      await w.run(50);
+      const resumed = a.sendConfirmed(b.peerId, 'resumed');
+      await w.run(300);
+      expect(await resumed).toBe('acked');
+      expect(got).toEqual(['first', 'resumed']);
+      directed('full');
+    }
+    await w.run(700);
+    expect(a.getPeer(b.peerId)).toBeNull();
+    w.net.freeze('relay', b.peerId);
+    for (let i = 0; i < 2; i++) {
+      const other = await w.join();
+      await w.run(50);
+      expect(a.getPeer(other.peerId)).not.toBeNull();
+      crash(other);
+      await w.run(700);
+    }
+    w.net.freeze('relay', b.peerId, false);
+    expect(b.getPeer(a.peerId)).not.toBeNull();
+    directed(); // even a directed admission must not recreate sequence 1
+    await w.run(50);
+    const duplicate = a.sendConfirmed(b.peerId, 'not delivered', { timeoutMs: 300 });
+    await w.run(300);
+    expect(got).toEqual(reason === 'full' ? ['first', 'resumed'] : ['first']);
+    expect(await duplicate).toBe('disconnected');
+    expect(a.getPeer(b.peerId)).toBeNull();
+    crash(b);
+    const replacement = await w.join({ identity });
+    const fresh = collect(replacement);
+    await w.run(50);
+    directed(); // the old SID stays retired even after its departure record has been replaced
+    await w.run(50);
+    const receipt = a.sendConfirmed(b.peerId, 'new session', { timeoutMs: 300 });
+    await w.run(300);
+    expect(await receipt).toBe('acked');
+    expect(fresh).toEqual(['new session']);
   });
 
   it('stops suspended links on eviction, new session, goodbye and close', async () => {

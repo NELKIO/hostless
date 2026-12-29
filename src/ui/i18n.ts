@@ -183,8 +183,8 @@ export const STRINGS: Record<Lang, Record<StringKey, string>> = { en, ru };
 export function resolveLang(attr?: string | null): Lang {
   const pick = (value: unknown): Lang | null => {
     const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
-    if (text.startsWith('ru')) return 'ru';
-    if (text.startsWith('en')) return 'en';
+    if (/^ru(?:-|$)/.test(text)) return 'ru';
+    if (/^en(?:-|$)/.test(text)) return 'en';
     return null;
   };
   const explicit = pick(attr);

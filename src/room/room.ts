@@ -13,10 +13,11 @@ import { realClock, type Clock } from '../util/timers.js';
 import { netlog } from '../util/log.js';
 import { cloneJson, isRecord } from '../util/stable-json.js';
 import { HostlessError } from '../error.js';
+import { sha256 } from '../crypto/hash.js';
 import { Identity, type PeerId } from '../identity.js';
 import { roomSecrets, DEFAULT_KDF_ITERATIONS, type RoomSecrets } from './secrets.js';
 import { dataHeader, DATA_OVERHEAD, decodeHello, encodeData, encodeHello, frameKind, openData, PairKeys, type AppInfo, type Hello } from './frames.js';
-import { Link, type LinkOptions } from './link.js';
+import { checkedSegmentBytes, Link, type DeliveryOptions, type DeliveryResult, type LinkOptions, type LinkStats } from './link.js';
 import { ANY_SID, DATA_SEG_HEADER, decodeSegment, SegType } from './segments.js';
 import type { Path, PathContext, PathFactory } from '../paths/types.js';
 
@@ -115,6 +116,26 @@ interface Peer {
   reachable: Set<string>;
 }
 
+/** Unlike the departure cache, this append-only Bloom filter cannot forget a discarded
+ * sequence space. A false positive after heavy churn costs a join, never a false ACK. */
+class RetiredSessions {
+  private bits = new Uint8Array(32 * 1024);
+
+  private positions(id: PeerId, sid: string): number[] {
+    const digest = sha256(id + sid);
+    const view = new DataView(digest.buffer, digest.byteOffset, digest.byteLength);
+    return Array.from({ length: 8 }, (_, i) => view.getUint32(i * 4) % (this.bits.length * 8));
+  }
+
+  add({ id, sid }: Peer): void {
+    for (const bit of this.positions(id, sid)) this.bits[bit >> 3] |= 1 << (bit & 7);
+  }
+
+  has(id: PeerId, sid: string): boolean {
+    return this.positions(id, sid).every((bit) => this.bits[bit >> 3] & (1 << (bit & 7)));
+  }
+}
+
 export class Room {
   readonly events = new Emitter<RoomEvents>();
   readonly identity: Identity;
@@ -126,6 +147,7 @@ export class Room {
   private peers = new Map<PeerId, Peer>();
   /** Inactive links still own the sequence numbers for their session pair. */
   private suspended = new Map<PeerId, Peer>();
+  private retired = new RetiredSessions();
   private waiters = new Set<() => void>();
   private keys: PairKeys;
   private meta: Record<string, unknown>;
@@ -134,6 +156,7 @@ export class Room {
   private o: Required<Pick<JoinOptions, 'maxPeers' | 'awayMs' | 'leaveMs' | 'handshakeMs' | 'aloneMs' | 'presenceMs' | 'tickMs'>>;
   private linkOpts: LinkOptions;
   private helloSentAt = new Map<string, number>();
+  private lastAnnouncement = -Infinity;
   private refused = new Map<PeerId, number>();
   private incompatibleSeen = new Map<PeerId, number>();
   private unknownNoticeAt = new Map<PeerId, number>();
@@ -144,6 +167,7 @@ export class Room {
   private everUp = false;
   private _status: RoomStatus = 'connecting';
   private closed = false;
+  private closing?: Promise<void>;
 
   /** use `joinRoom()` */
   constructor(opts: JoinOptions & { secrets: RoomSecrets }, paths: Path[]) {
@@ -152,10 +176,9 @@ export class Room {
     this.random = opts.random ?? randomBytes;
     this.sid = randomHex(8, this.random);
     this.code = opts.code;
-    this.app = opts.app;
+    this.app = { ...opts.app };
     this.secrets = opts.secrets;
     this.paths = paths;
-    this.meta = this.checkedMeta(opts.meta ?? {});
     this.keys = new PairKeys(this.identity, this.secrets);
     this.o = {
       maxPeers: opts.maxPeers ?? 8,
@@ -167,7 +190,10 @@ export class Room {
       tickMs: opts.tickMs ?? 100,
     };
     const minFrame = Math.min(...paths.map((p) => p.maxFrame), 16_384);
-    this.linkOpts = { segmentBytes: Math.max(64, minFrame - DATA_OVERHEAD - DATA_SEG_HEADER), ...opts.link };
+    const payloadLimit = minFrame - DATA_OVERHEAD - DATA_SEG_HEADER;
+    if (!Number.isSafeInteger(payloadLimit) || payloadLimit < 1) throw new RangeError('hostless: invalid path maxFrame');
+    this.linkOpts = { ...opts.link, segmentBytes: checkedSegmentBytes(opts.link?.segmentBytes ?? payloadLimit, payloadLimit) };
+    this.meta = this.checkedMeta(opts.meta ?? {});
     for (const path of paths) this.addPath(path);
     this.timer = this.clock.setInterval(() => this.tick(), this.o.tickMs);
     if (opts.leaveOnPageHide ?? typeof globalThis.addEventListener === 'function') {
@@ -215,6 +241,20 @@ export class Room {
     return p.link.send([channel, data], reliable);
   }
 
+  /** Reliable send with a receipt for this message's final segment. Not an application-level acknowledgement. */
+  async sendConfirmed(peer: PeerId, data: unknown, { channel = 'app', ...options }: DeliveryOptions & { channel?: string } = {}): Promise<DeliveryResult> {
+    if (this.closed) return 'closed';
+    const p = this.peers.get(peer);
+    if (!p) return 'disconnected';
+    return p.link.sendConfirmed([channel, data], options);
+  }
+
+  /** A snapshot of this link's counters and current queue depth in segments. */
+  linkStats(peer: PeerId): (LinkStats & { queued: number }) | null {
+    const link = this.peers.get(peer)?.link;
+    return link ? { ...link.stats, queued: link.queued } : null;
+  }
+
   /** Whether the encoded channel message fits within the link's message size limit. */
   fits(data: unknown, channel = 'app'): boolean {
     try {
@@ -235,6 +275,7 @@ export class Room {
   channel<T = unknown>(name: string) {
     return {
       send: (peer: PeerId, data: T, opts: { reliable?: boolean } = {}) => this.send(peer, data, { ...opts, channel: name }),
+      sendConfirmed: (peer: PeerId, data: T, opts?: DeliveryOptions) => this.sendConfirmed(peer, data, { ...opts, channel: name }),
       broadcast: (data: T, opts: { reliable?: boolean } = {}) => this.broadcast(data, { ...opts, channel: name }),
       on: (handler: (message: RoomMessage<T>) => void) =>
         this.events.on('message', (m) => {
@@ -245,6 +286,8 @@ export class Room {
 
   setMeta(meta: Record<string, unknown>): void {
     this.meta = this.checkedMeta(meta);
+    // Receivers ignore equal timestamps. Multiple metadata edits can share a clock tick.
+    this.lastAnnouncement = Math.max(Math.trunc(this.clock.now()), this.lastAnnouncement + 1);
     this.announce(true);
   }
 
@@ -285,26 +328,31 @@ export class Room {
   }
 
   /** Say goodbye and close every path. */
-  async leave(): Promise<void> {
-    if (this.closed) return;
+  leave(): Promise<void> {
+    if (this.closing) return this.closing;
+    // Share shutdown with concurrent callers, including peer-leave listeners. Give frames time to leave the sockets.
+    this.closing = new Promise<void>((resolve) => {
+      this.clock.setTimeout(() => {
+        closePaths(this.paths);
+        this._status = 'closed';
+        this.events.emit('status', 'closed');
+        resolve();
+      }, 150);
+    });
     for (const p of this.peers.values()) p.link.bye();
     this.announce(true, true);
     this.closed = true;
     this.clock.clearInterval(this.timer);
     for (const onClose of this.waiters) onClose();
     for (const off of this.offs) off();
-    for (const p of this.suspended.values()) p.link.stop();
+    for (const p of this.suspended.values()) p.link.stop('closed');
     this.suspended.clear();
     for (const p of this.peers.values()) {
-      p.link.stop();
+      p.link.stop('closed');
       this.events.emit('peer-leave', this.info(p), 'closed');
     }
     this.peers.clear();
-    // let the goodbye frames leave the sockets before closing them
-    await new Promise<void>((resolve) => this.clock.setTimeout(resolve, 150));
-    closePaths(this.paths);
-    this._status = 'closed';
-    this.events.emit('status', 'closed');
+    return this.closing;
   }
 
   // ---------------------------------------------------------------- paths
@@ -365,7 +413,10 @@ export class Room {
 
   private checkedMeta(meta: Record<string, unknown>): Record<string, unknown> {
     // Validate the largest (directed rejection) envelope before replacing a working announcement.
-    this.helloFrame(this.peerId, { reject: 'protocol' }, meta);
+    const frame = this.helloFrame(this.peerId, { reject: 'protocol' }, meta);
+    if (!this.paths.some((path) => path.maxFrame >= frame.length)) {
+      throw new RangeError(`hostless: no path maxFrame can carry the hello (${frame.length} B)`);
+    }
     const copy = cloneJson(meta);
     if (!isRecord(copy)) throw new TypeError('hostless: meta must be a JSON object');
     return copy;
@@ -375,7 +426,7 @@ export class Room {
     return encodeHello(
       this.identity,
       this.secrets,
-      { sid: this.sid, at: this.clock.now(), to, app: this.app, meta, hints: this.hints(), ...extra },
+      { sid: this.sid, at: Math.max(Math.trunc(this.clock.now()), this.lastAnnouncement), to, app: this.app, meta, hints: this.hints(), ...extra },
       this.random,
     );
   }
@@ -383,7 +434,9 @@ export class Room {
   private helloOn(path: Path, to: PeerId | null, extra: { reject?: 'full' | 'protocol'; bye?: boolean } = {}): void {
     if (!path.up || this.closed) return;
     try {
-      path.send(to, this.helloFrame(to, extra));
+      this.lastAnnouncement = Math.max(this.lastAnnouncement, Math.trunc(this.clock.now()));
+      const frame = this.helloFrame(to, extra);
+      if (frame.length <= path.maxFrame) path.send(to, frame);
       if (to === null) this.helloSentAt.set(path.name, this.clock.now());
     } catch (error) {
       netlog('hello-failed', { path: path.name, error: String(error) });
@@ -398,14 +451,14 @@ export class Room {
     const every = !this.peers.size ? this.o.aloneMs : anyUnconfirmed ? this.o.handshakeMs : this.o.presenceMs;
     for (const path of this.paths) {
       if (!path.up) continue;
-      if (!force && now - (this.helloSentAt.get(path.name) ?? 0) < every) continue;
+      if (!force && now - (this.helloSentAt.get(path.name) ?? -Infinity) < every) continue;
       this.helloOn(path, null, bye ? { bye: true } : {});
     }
   }
 
   private replyTo(p: Peer | null, id: PeerId, path: Path): void {
     const now = this.clock.now();
-    const last = p ? p.lastReplyAt : (this.unknownNoticeAt.get(id) ?? 0);
+    const last = p ? p.lastReplyAt : (this.unknownNoticeAt.get(id) ?? -Infinity);
     if (now - last < 500) return;
     if (p) p.lastReplyAt = now;
     else {
@@ -439,11 +492,14 @@ export class Room {
     const sameSid = h.sid === (gone?.sid ?? previous?.sid);
     // Even a new session must be newer than the last announcement of its predecessor.
     if (!sameSid && h.at <= lastAt) return;
+    if (previous?.sid !== h.sid && this.retired.has(h.from, h.sid)) return;
     if (sameSid && gone?.reason === 'bye' && (!h.bye || h.at <= lastAt)) return;
     path.bind(h.from, via);
 
     if (h.app.id !== this.app.id || h.app.protocol !== this.app.protocol || h.reject === 'protocol') {
-      if (now - (this.incompatibleSeen.get(h.from) ?? 0) > 10_000) {
+      // A newer page supersedes the old link even when we cannot speak its protocol.
+      if (!sameSid && previous) this.depart(h.from, h.sid, h.at, 'timeout');
+      if (now - (this.incompatibleSeen.get(h.from) ?? -Infinity) > 10_000) {
         this.incompatibleSeen.set(h.from, now);
         capMap(this.incompatibleSeen, 256);
         this.events.emit('incompatible', { peer: h.from, theirs: h.app, ours: this.app });
@@ -467,7 +523,7 @@ export class Room {
       if (sameSid && gone?.reason === 'full' && h.to === null) return;
       if (this.peers.size + 1 >= this.o.maxPeers) {
         if (previous && !sameSid) this.depart(h.from, h.sid, h.at, 'timeout');
-        if (now - (this.refused.get(h.from) ?? 0) > 2000) {
+        if (now - (this.refused.get(h.from) ?? -Infinity) > 2000) {
           this.refused.set(h.from, now);
           capMap(this.refused, 256);
           this.helloOn(path, h.from, { reject: 'full' });
@@ -486,7 +542,10 @@ export class Room {
     }
     if (h.sid !== p.sid) {
       netlog('peer-restart', { peer: h.from });
+      this.retired.add(p);
       p.sid = h.sid;
+      p.app = h.app;
+      p.lastReplyAt = -Infinity;
       p.confirmed = false;
       p.link.reset(h.sid);
       p.reachable = new Set();
@@ -527,12 +586,12 @@ export class Room {
       resumed.state = 'connected';
       resumed.joinedAt = now;
       resumed.confirmed = false;
-      resumed.lastReplyAt = 0;
+      resumed.lastReplyAt = -Infinity;
       resumed.link.lastHeard = now;
       this.peers.set(id, resumed);
       return resumed;
     }
-    resumed?.link.stop();
+    if (resumed) this.discard(resumed);
     const p: Peer = {
       id,
       sid: h.sid,
@@ -543,7 +602,7 @@ export class Room {
       route: null,
       joinedAt: now,
       confirmed: false,
-      lastReplyAt: 0,
+      lastReplyAt: -Infinity,
       reachable: new Set(),
       link: null as unknown as Link,
     };
@@ -555,7 +614,12 @@ export class Room {
         send: (name, segment) => {
           const path = this.paths.find((x) => x.name === name);
           if (!path || !path.up) return false;
-          return path.send(id, encodeData(this.keys, this.peerId, id, segment, this.random));
+          try {
+            return path.send(id, encodeData(this.keys, this.peerId, id, segment, this.random));
+          } catch (error) {
+            netlog('data-failed', { path: name, error: String(error) });
+            return false;
+          }
         },
         deliver: (value, reliable) => this.deliver(p, value, reliable),
         staleTarget: (name) => {
@@ -608,6 +672,11 @@ export class Room {
     this.events.emit('message', { peer: p.id, channel: value[0], data: value[1], reliable });
   }
 
+  private discard(p: Peer): void {
+    this.retired.add(p);
+    p.link.stop();
+  }
+
   private depart(id: PeerId, sid: string, at: number, reason: DepartureReason): void {
     this.departed.delete(id);
     this.departed.set(id, { sid, at, reason });
@@ -619,7 +688,7 @@ export class Room {
     this.peers.delete(id);
     if (reason === 'bye' || sid !== p.sid) {
       this.suspended.delete(id);
-      p.link.stop();
+      this.discard(p);
     } else {
       // Stop ticking and sending (including delayed ACKs), but keep both directions' sequence state.
       for (const name of p.reachable) p.link.pathDown(name);
@@ -629,7 +698,7 @@ export class Room {
       if (this.suspended.size > this.o.maxPeers) {
         const oldest = this.suspended.values().next().value!;
         this.suspended.delete(oldest.id);
-        oldest.link.stop();
+        this.discard(oldest);
       }
     }
     if (info) this.events.emit('peer-leave', info, reason === 'bye' ? 'bye' : 'timeout');
@@ -664,8 +733,8 @@ export class Room {
   private info(p: Peer): PeerInfo {
     return {
       id: p.id,
-      meta: p.meta,
-      app: p.app,
+      meta: cloneJson(p.meta),
+      app: { ...p.app },
       state: p.state,
       route: p.link.stopped ? p.route : p.link.route(),
       rtt: p.link.rtt(),
@@ -691,6 +760,7 @@ function closePaths(paths: Path[]): void {
 
 /** Join a room: derive its secrets, open every path, start announcing. */
 export async function joinRoom(opts: JoinOptions): Promise<Room> {
+  opts = { ...opts, app: { ...opts.app }, paths: opts.paths.slice() };
   const secrets = opts.secrets ?? (await roomSecrets(opts.app.id, opts.code, opts.kdfIterations ?? DEFAULT_KDF_ITERATIONS));
   const identity = opts.identity ?? Identity.generate(opts.random);
   const ctx: PathContext = {

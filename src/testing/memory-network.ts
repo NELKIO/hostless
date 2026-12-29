@@ -77,7 +77,9 @@ class Medium {
         const copy = frame.slice();
         this.net.clock.setTimeout(() => {
           // conditions may have changed while the frame was in flight
-          if (!this.canTalk(from.self, target.self) || target.closed || !this.members.has(target.self)) {
+          // A superseded direct sender cannot authenticate its replacement's channel.
+          const staleSender = from.direct && this.members.get(from.self) !== from;
+          if (staleSender || !this.canTalk(from.self, target.self) || target.closed || this.members.get(target.self) !== target) {
             this.stats.dropped++;
             return;
           }
@@ -144,8 +146,11 @@ export class MemoryPath implements Path {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.medium.members.delete(this.self);
-    for (const member of this.medium.members.values()) member.peerLeft(this.self);
+    // A replacement may already own the same identity while the old room is finishing leave().
+    if (this.medium.members.get(this.self) === this) {
+      this.medium.members.delete(this.self);
+      for (const member of this.medium.members.values()) member.peerLeft(this.self);
+    }
     this.events.emit('down');
   }
 }
@@ -201,7 +206,9 @@ export class MemoryNetwork {
   attach(name: string, self: PeerId): MemoryPath {
     const m = this.get(name);
     const path = new MemoryPath(name, self, m);
+    const replacing = m.members.has(self);
     m.members.set(self, path);
+    if (replacing) for (const member of m.members.values()) member.peerLeft(self);
     return path;
   }
 
